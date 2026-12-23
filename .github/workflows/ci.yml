@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    name: Node ${{ matrix.node }} · Tests & Leak Guard
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [20, 22]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Syntax check
+        run: npm run check:syntax
+
+      - name: Zero-secret leak guard
+        run: npm run check:leaks
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Verify PowerShell installer builds cleanly
+        run: |
+          npm run build:ps1
+          git diff --exit-code install-abdo-proxy.ps1 update-abdo-proxy.ps1

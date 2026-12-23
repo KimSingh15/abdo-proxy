@@ -1,0 +1,40 @@
+{
+  "host": "127.0.0.1",
+  "port": 8787,
+  "defaultMode": "primary",
+  "blockedModels": [
+    "gpt-6-luna"
+  ],
+  "modes": [
+    {
+      "name": "primary",
+      "baseUrl": "https://api.example.com/v1",
+      "bearerToken": "YOUR_API_KEY_HERE",
+      "blockedModels": [
+        "gpt-6-luna"
+      ],
+      "allowedModels": [
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-sol",
+        "gpt-6-astra"
+      ]
+    },
+    {
+      "name": "backup",
+      "baseUrl": "https://backup.example.com/v1",
+      "model": "gpt-6.3-astra",
+      "bearerToken": "YOUR_BACKUP_API_KEY_HERE"
+    }
+  ],
+  "headerTimeoutMs": 180000,
+  "precommitStallTimeoutMs": 120000,
+  "heartbeatIntervalMs": 5000,
+  "earlyHeadersGraceMs": 3000,
+  "backoffInitialMs": 500,
+  "backoffMaxMs": 5000,
+  "backoffJitter": 0.25,
+  "retryAfterMaxMs": 60000,
+  "logFile": "proxy.log"
+}
