@@ -23,11 +23,12 @@
   "scripts": {
     "start": "node src/server.mjs",
     "dashboard": "node src/dashboard.mjs",
-    "test": "node tests/proxy.test.mjs",
+    "test": "node --test tests/compaction.test.mjs tests/leak-guard.test.mjs && node tests/proxy.test.mjs",
     "probe": "node scripts/probe.mjs",
     "build:ps1": "node scripts/build-installer.mjs",
-    "check:syntax": "node --check src/server.mjs && node --check src/dashboard.mjs && node --check tests/proxy.test.mjs && node --check scripts/probe.mjs && node --check scripts/check-leaks.mjs && node --check scripts/build-installer.mjs",
+    "check:syntax": "node --check src/server.mjs && node --check src/dashboard.mjs && node --check src/compaction.mjs && node --check src/summary.mjs && node --check tests/compaction.test.mjs && node --check tests/leak-guard.test.mjs && node --check tests/installer-parity.test.mjs && node --check tests/proxy.test.mjs && node --check scripts/probe.mjs && node --check scripts/check-leaks.mjs && node --check scripts/build-installer.mjs",
     "check:leaks": "node scripts/check-leaks.mjs",
-    "check": "npm run check:syntax && npm run check:leaks && npm test"
+    "check:bundles": "node --test tests/installer-parity.test.mjs",
+    "check": "npm run check:syntax && npm run check:leaks && npm run check:bundles && npm test"
   }
 }

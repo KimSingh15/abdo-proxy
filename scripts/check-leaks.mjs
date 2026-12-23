@@ -37,7 +37,9 @@ function walk(dir) {
     for (const { name, re } of FORBIDDEN) {
       re.lastIndex = 0;
       const m = re.exec(text);
-      if (m) hits.push(`${rel}: matched ${name} (${m[0].slice(0, 24)}...)`);
+      // A scan can run against a checkout with private runtime files. Never
+      // copy even the start of a matching credential into logs or CI output.
+      if (m) hits.push(`${rel}: matched ${name}`);
     }
   }
 }

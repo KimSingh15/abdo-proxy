@@ -651,7 +651,7 @@ function buildModeFromApi(raw, existing) {
 }
 
 /** Persist current runtime providers + defaultMode into config.json. */
-function persistRuntimeConfig() {
+function persistRuntimeConfig(compaction = cfg.compaction) {
   const filePath = cfg.configPath;
   if (!filePath) throw new Error('no config path available');
   let raw = {};
@@ -669,7 +669,7 @@ function persistRuntimeConfig() {
   if (next.blockedModels === undefined && process.env.CHATFLOWAI_GLOBAL_BLOCKED_MODELS === undefined) {
     next.blockedModels = [...(cfg.globalBlockedModels || [])];
   }
-  next.compaction = { ...DEFAULTS.compaction, ...cfg.compaction };
+  next.compaction = { ...DEFAULTS.compaction, ...compaction };
   next.defaultMode = defaultModeName;
   next.modes = cfg.upstreams.map(modeToDisk);
   delete next.upstreams;
@@ -821,14 +821,10 @@ async function compactRequestBuffer(bodyBuf, upstream, reason, signal, req) {
   for (const name of ['authorization', 'api-key', 'x-api-key', 'openai-organization', 'openai-project', 'user-agent', 'originator', 'version']) {
     if (forwarded[name]) headers[name] = forwarded[name];
   }
-  try {
-    return await compactBody(body, {
-      settings: cfg.compaction, bodyBuf, signal, headers,
-      target: buildTargetUrl('/v1/responses', upstream),
-    }, reason);
-  } catch {
-    return null; // No safe cut or summary failure: preserve normal relay behavior.
-  }
+  return compactBody(body, {
+    settings: cfg.compaction, bodyBuf, signal, headers,
+    target: buildTargetUrl('/v1/responses', upstream),
+  }, reason);
 }
 
 function summarizeErrorText(status, text) {
@@ -921,6 +917,19 @@ function sendJson(res, status, obj) {
   const body = Buffer.from(JSON.stringify(obj));
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': body.length });
   res.end(body);
+}
+
+function sendCompactionFailure(res, stats, error) {
+  if (error?.code !== 'relay_context_too_large') return false;
+  stats.outcome = 'compaction_rejected';
+  stats.error = error.code;
+  stats.httpStatusToClient = res.headersSent ? 200 : 413;
+  const payload = { code: error.code, message: error.message };
+  if (!res.destroyed) {
+    if (res.headersSent) res.end(`event: error\ndata: ${JSON.stringify({ type: 'error', ...payload })}\n\n`);
+    else sendJson(res, 413, { error: { type: 'invalid_request_error', ...payload } });
+  }
+  return true;
 }
 
 async function readRequestBody(req, maxBytes) {
@@ -1410,6 +1419,11 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
           if (retryThisAttempt) break;
         }
       } catch (e) {
+        if (e?.code === 'relay_context_too_large') {
+          ac.abort();
+          unlink();
+          throw e;
+        }
         if (!committed) {
           if (clientGone()) {
             retryThisAttempt = null;
@@ -1484,6 +1498,7 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
     // client gone
     stats.outcome = stats.outcome || 'client_disconnected';
   } catch (e) {
+    if (sendCompactionFailure(res, stats, e)) return;
     stats.outcome = 'proxy_error';
     stats.error = String(e?.stack || e).slice(0, 500);
     if (!res.headersSent && !res.destroyed) {
@@ -1620,6 +1635,7 @@ async function relayBuffered(ctx, req, res, bodyBuf) {
     }
     stats.outcome = stats.outcome || 'client_disconnected';
   } catch (e) {
+    if (sendCompactionFailure(res, stats, e)) return;
     stats.outcome = 'proxy_error';
     stats.error = String(e?.stack || e).slice(0, 500);
     sendJson(res, 502, { error: { message: 'chatflowai proxy error', type: 'proxy_error' } });
@@ -1762,6 +1778,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     const createShortcuts = parsed.createShortcuts === true;
+    let nextCompaction;
     if (hasCompaction) {
       const next = parsed.compaction;
       if (!next || typeof next !== 'object' || Array.isArray(next)) { sendJson(res, 400, { ok: false, error: 'compaction must be an object' }); return; }
@@ -1774,14 +1791,17 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { ok: false, error: 'minInputItems cannot exceed maxInputItems' });
         return;
       }
-      cfg.compaction = candidate;
+      nextCompaction = candidate;
     }
     if (!hasStartup && !createShortcuts && !hasCompaction) {
       sendJson(res, 400, { ok: false, error: 'nothing to update: send {"startup":true|false} and/or {"createShortcuts":true}' });
       return;
     }
     try {
-      if (hasCompaction) persistRuntimeConfig();
+      if (hasCompaction) {
+        persistRuntimeConfig(nextCompaction);
+        cfg.compaction = nextCompaction;
+      }
       if (hasStartup) setStartupEnabled(parsed.startup);
       if (createShortcuts) createShortcutFiles();
     } catch (e) {
@@ -2144,6 +2164,7 @@ const server = http.createServer(async (req, res) => {
       await relayBuffered({ stats, clientAbort, mode: requestMode }, req, res, outBody);
     }
   } catch (e) {
+    if (sendCompactionFailure(res, stats, e)) return;
     stats.outcome = 'unhandled_error';
     stats.error = String(e?.stack || e).slice(0, 500);
     if (!res.headersSent) sendJson(res, 500, { error: { message: 'chatflowai-proxy internal error', type: 'proxy_error' } });

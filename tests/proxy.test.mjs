@@ -375,7 +375,8 @@ function startAuxMock(handler) {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     let body = null;
-    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch {}
+    const rawBody = Buffer.concat(chunks).toString('utf8');
+    try { body = JSON.parse(rawBody); } catch {}
     const rec = {
       path: req.url,
       auth: req.headers.authorization,
@@ -385,6 +386,7 @@ function startAuxMock(handler) {
       scenarioA: req.headers['x-scenario-a'] || '',
       scenarioB: req.headers['x-scenario-b'] || '',
       compactionScenario: req.headers['x-compaction-scenario'] || '',
+      ...(req.headers['x-compaction-scenario'] ? { rawBody, body, contentLength: req.headers['content-length'] } : {}),
     };
     records.push(rec);
     handler(req, res, rec);
@@ -1027,9 +1029,9 @@ test('dashboard provider API adds providers, keeps keys private, edits whitelist
   const dashPort = 18811;
   const proxy = `http://127.0.0.1:${proxyPort}`;
   const dash = `http://127.0.0.1:${dashPort}`;
-  const configPath = path.join(os.tmpdir(), `abdo-proxy-api-config-${process.pid}.json`);
-  const log = path.join(os.tmpdir(), `abdo-proxy-api-log-${process.pid}.log`);
-  for (const f of [configPath, log]) { try { fs.unlinkSync(f); } catch {} }
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'abdo-proxy-api-'));
+  const configPath = path.join(tempRoot, 'config.json');
+  const log = path.join(tempRoot, 'proxy.log');
   const TOK_ALPHA = 'tok-alpha-secret-9911';
   const TOK_BETA = 'tok-beta-secret-9922';
   const TOK_ASTRA = 'tok-astra-secret-9933';
@@ -1290,8 +1292,7 @@ test('dashboard provider API adds providers, keeps keys private, edits whitelist
     try { b.srv.close(); b.srv.closeAllConnections?.(); } catch {}
     try { c.srv.close(); c.srv.closeAllConnections?.(); } catch {}
     await sleep(80);
-    try { fs.unlinkSync(configPath); } catch {}
-    try { fs.unlinkSync(log); } catch {}
+    fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 3 });
   }
 });
 
@@ -1482,9 +1483,18 @@ test('compaction proactively reduces history and recovers buffered and SSE turn 
   const upstream = await startAuxMock((req, res, rec) => {
     const scenario = req.headers['x-compaction-scenario'] || 'proactive';
     const seen = upstream.records.filter((item) => item.compactionScenario === scenario).length;
-    if (scenario === 'buffered-turn-limit' && seen === 1) {
+    if (scenario === 'repeat-limit' || (seen === 1 && ['buffered-turn-limit', 'stream-http-limit', 'ambiguous-recovery',
+      'buffered-budget', 'already-compacted-budget'].includes(scenario))) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: { code: 'session_turn_limit_exceeded', message: 'session turn limit exceeded', type: 'invalid_request_error' } }));
+      return;
+    }
+    if (scenario === 'sse-budget') {
+      setTimeout(() => {
+        sseHeaders(res);
+        ev(res, 'response.failed', { response: { error: { code: 'session_turn_limit_exceeded' } } });
+        res.end();
+      }, 300);
       return;
     }
     if (scenario === 'sse-turn-limit' && seen === 1) {
@@ -1498,12 +1508,13 @@ test('compaction proactively reduces history and recovers buffered and SSE turn 
     else nonstreamJson(res);
   });
   const port = 18814;
-  const log = path.join(os.tmpdir(), `abdo-proxy-compaction-${process.pid}.log`);
-  const config = path.join(os.tmpdir(), `abdo-proxy-compaction-${process.pid}.json`);
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'abdo-proxy-compaction-'));
+  const log = path.join(tempRoot, 'proxy.log');
+  const config = path.join(tempRoot, 'config.json');
   fs.writeFileSync(config, JSON.stringify({
-    host: '127.0.0.1', port, logFile: log,
+    host: '127.0.0.1', port, logFile: log, earlyHeadersGraceMs: 75,
     compaction: {
-      enabled: true, maxInputItems: 4, minInputItems: 2, llmSummary: false,
+      enabled: true, maxInputItems: 6, minInputItems: 2, llmSummary: false,
       summaryMaxOutputTokens: 32, summaryTimeoutMs: 1000, maxBodyBytes: 1500000,
       preserveFirstUserTurn: true, preserveAllUserTurns: true,
     },
@@ -1526,11 +1537,25 @@ test('compaction proactively reduces history and recovers buffered and SSE turn 
   const history = (count = 8) => Array.from({ length: count }, (_, i) => ({
     type: 'message', role: 'user', content: [{ type: 'input_text', text: `history-${i}` }],
   }));
-  const postCompaction = async (scenario, stream) => fetch(`http://127.0.0.1:${port}/v1/responses`, {
+  const requestBody = (stream, input = history()) => ({ model: 'gpt-6.3-astra', input,
+    instructions: 'Retain this exact instruction.', stream, store: false, tools: [], metadata: { fixture: 'keep' } });
+  const base = `http://127.0.0.1:${port}`;
+  const postRaw = (scenario, body, route = '/v1/responses') => fetch(`${base}${route}`, {
     method: 'POST',
     headers: { Authorization: 'Bearer local', 'Content-Type': 'application/json', 'x-compaction-scenario': scenario },
-    body: JSON.stringify({ model: 'gpt-6.3-astra', input: history(), stream }),
+    body, signal: AbortSignal.timeout(8000),
   });
+  const postCompaction = (scenario, stream, input) => postRaw(scenario, JSON.stringify(requestBody(stream, input)));
+  const recordsFor = scenario => upstream.records.filter(rec => rec.compactionScenario === scenario);
+  const update = async compaction => {
+    const response = await fetch(`${base}/__chatflowai/settings`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ compaction }),
+    });
+    await response.json();
+    return response.status;
+  };
+  const effective = async () => (await (await fetch(`${base}/__chatflowai/health`)).json()).compaction;
+  const saved = () => JSON.parse(fs.readFileSync(config, 'utf8')).compaction;
   try {
     await waitProxy();
     const proactive = await postCompaction('proactive', false);
@@ -1538,27 +1563,178 @@ test('compaction proactively reduces history and recovers buffered and SSE turn 
     assert.equal(upstream.records[0].compactionScenario, 'proactive');
     assert.ok(upstream.records[0].bodyItems < 8, 'proactive compaction must reduce the input history');
 
-    const buffered = await postCompaction('buffered-turn-limit', false);
+    const recoveryHistory = history(6); // No proactive cut; the mock triggers reactive compaction.
+    const buffered = await postCompaction('buffered-turn-limit', false, recoveryHistory);
     assert.equal(buffered.status, 200);
     assert.equal((await buffered.json()).status, 'completed');
     const bufferedHits = upstream.records.filter((item) => item.compactionScenario === 'buffered-turn-limit');
     assert.equal(bufferedHits.length, 2);
-    assert.ok(bufferedHits[1].bodyItems < 8, 'buffered recovery must retry with compacted history');
+    assert.equal(bufferedHits[0].bodyItems, recoveryHistory.length);
+    assert.ok(bufferedHits[1].bodyItems < recoveryHistory.length, 'buffered recovery must retry with compacted history');
 
-    const streamed = await postCompaction('sse-turn-limit', true);
+    const streamed = await postCompaction('sse-turn-limit', true, recoveryHistory);
     assert.equal(streamed.status, 200);
     assert.match(await streamed.text(), /response\.completed/);
     const streamHits = upstream.records.filter((item) => item.compactionScenario === 'sse-turn-limit');
     assert.equal(streamHits.length, 2);
-    assert.ok(streamHits[1].bodyItems < 8, 'SSE recovery must retry with compacted history');
+    assert.equal(streamHits[0].bodyItems, recoveryHistory.length);
+    assert.ok(streamHits[1].bodyItems < recoveryHistory.length, 'SSE recovery must retry with compacted history');
+
+    for (const rec of upstream.records) {
+      const { input, ...actual } = rec.body;
+      const { input: original, ...expected } = requestBody(rec.compactionScenario === 'sse-turn-limit',
+        rec.compactionScenario.endsWith('turn-limit') ? recoveryHistory : history());
+      assert.deepEqual(actual, expected, 'every non-history field must survive on the wire');
+      assert.equal(Number(rec.contentLength), Buffer.byteLength(rec.rawBody));
+      assert.deepEqual(input[0], original[0]);
+      assert.deepEqual(input.at(-1), original.at(-1));
+    }
+
+    const protectedItems = [{ role: 'developer', content: 'initial' }, history()[0],
+      { role: 'developer', content: 'later' }, history().at(-1)];
+    const rejected = await postCompaction('proactive-budget', false, [...protectedItems,
+      ...history(), ...['third', 'fourth', 'fifth'].map(content => ({ role: 'developer', content }))]);
+    assert.equal(rejected.status, 413);
+    assert.equal((await rejected.json()).error.code, 'relay_context_too_large');
+    assert.equal(upstream.records.filter(item => item.compactionScenario === 'proactive-budget').length, 0);
+
+    const bufferedRejected = await postCompaction('buffered-budget', false, protectedItems);
+    assert.equal(bufferedRejected.status, 413);
+    assert.equal((await bufferedRejected.json()).error.code, 'relay_context_too_large');
+    assert.equal(upstream.records.filter(item => item.compactionScenario === 'buffered-budget').length, 1);
+
+    const streamingHttp = await postCompaction('stream-http-limit', true, recoveryHistory);
+    assert.equal(streamingHttp.status, 200);
+    assert.match(await streamingHttp.text(), /response\.completed/);
+    const repeated = await postCompaction('repeat-limit', false, recoveryHistory);
+    assert.equal(repeated.status, 400);
+    assert.equal((await repeated.json()).error.code, 'session_turn_limit_exceeded');
+    for (const scenario of ['stream-http-limit', 'repeat-limit']) {
+      const hits = recordsFor(scenario);
+      assert.equal(hits.length, 2);
+      assert.equal(hits[0].bodyItems, recoveryHistory.length);
+      assert.ok(hits[1].bodyItems < recoveryHistory.length);
+      assert.equal(Number(hits[1].contentLength), Buffer.byteLength(hits[1].rawBody));
+      assert.deepEqual({ ...hits[1].body, input: recoveryHistory }, hits[0].body);
+    }
+
+    const chatBatch = [{ role: 'assistant', tool_calls: ['A', 'B'].map(id => ({
+      id, type: 'function', function: { name: 'lookup', arguments: '{}' },
+    })) }, ...['B', 'A'].map(tool_call_id => ({ role: 'tool', tool_call_id, content: `result-${tool_call_id}` }))];
+    const chat = { model: 'fixture', messages: [{ role: 'user', content: 'Keep 🌲' },
+      ...history().map((_, i) => ({ role: 'assistant', content: `note-${i}` })), ...chatBatch,
+      { role: 'user', content: 'Continue' }], stream: false, store: false, tools: [], metadata: { input: [1, 2] } };
+    const chatRaw = JSON.stringify(chat, null, 2).replace('"messages":', '"mess\\u0061ges":');
+    const chatResponse = await postRaw('chat', chatRaw, '/v1/chat/completions?test=1');
+    assert.equal(chatResponse.status, 200);
+    await chatResponse.json();
+    const [chatHit] = recordsFor('chat');
+    assert.equal(chatHit.path, '/v1/chat/completions?test=1');
+    assert.equal(chatHit.bodyItems, 6);
+    assert.deepEqual(chatHit.body.messages.slice(2, -1), chatBatch);
+    assert.equal(chatHit.body.messages[1].role, 'assistant');
+    assert.equal('type' in chatHit.body.messages[1], false);
+    assert.equal(Number(chatHit.contentLength), Buffer.byteLength(chatHit.rawBody));
+    assert.ok(chatHit.rawBody.startsWith(chatRaw.slice(0, chatRaw.indexOf('[') + 1)));
+    assert.ok(chatHit.rawBody.endsWith(chatRaw.slice(chatRaw.indexOf('],\n  "stream"'))));
+    const linked = JSON.stringify({ ...requestBody(false), previous_response_id: 'resp_kept' }, null, 2);
+    const linkedResponse = await postRaw('linked', linked);
+    assert.equal(linkedResponse.status, 200);
+    await linkedResponse.json();
+    assert.equal(recordsFor('linked')[0].rawBody, linked);
+
+    assert.equal(await update({ maxInputItems: 4 }), 200);
+    const alreadyCompacted = await postCompaction('already-compacted-budget', false);
+    assert.equal(alreadyCompacted.status, 413);
+    assert.equal((await alreadyCompacted.json()).error.code, 'relay_context_too_large');
+    const compactedHits = upstream.records.filter(item => item.compactionScenario === 'already-compacted-budget');
+    assert.equal(compactedHits.length, 1);
+    assert.equal(compactedHits[0].bodyItems, 4);
+    assert.ok(compactedHits[0].body.input.some(item => item.content?.startsWith?.('[Earlier conversation history')));
+
+    const streamedRejected = await postCompaction('sse-budget', true, protectedItems);
+    assert.equal(streamedRejected.status, 200, 'early SSE headers already committed');
+    const failure = await streamedRejected.text();
+    assert.match(failure, /event: error\ndata: .*relay_context_too_large/);
+    assert.equal(failure.match(/^event: error$/gm)?.length, 1);
+    assert.doesNotMatch(failure, /response\.failed|response\.completed/);
+    assert.equal(upstream.records.filter(item => item.compactionScenario === 'sse-budget').length, 1);
 
     const settings = await (await fetch(`http://127.0.0.1:${port}/__chatflowai/settings`)).json();
     assert.equal(settings.compaction.enabled, true);
     assert.equal(settings.compaction.llmSummary, false);
+
+    assert.equal(await update({ maxInputItems: 10 }), 200);
+    const parallel = [
+      { type: 'function_call', call_id: 'call_a', name: 'lookup', arguments: '{}' },
+      { type: 'function_call', call_id: 'call_b', name: 'lookup', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_b', output: 'B' },
+      { type: 'function_call_output', call_id: 'call_a', output: 'A' },
+    ];
+    const progress = label => history(20).map((_, i) => ({ role: 'assistant', content: `${label} ${i}` }));
+    const combinedHistory = [...protectedItems.slice(0, 2), ...progress('before correction'),
+      protectedItems[2], ...progress('after correction'), ...parallel, protectedItems[3]];
+    const combined = await postCompaction('combined', true, combinedHistory);
+    assert.equal(combined.status, 200);
+    assert.match(await combined.text(), /response\.completed/);
+    const [combinedHit] = upstream.records.filter(item => item.compactionScenario === 'combined');
+    const { input: actualInput, ...otherFields } = combinedHit.body;
+    assert.deepEqual({ input: combinedHistory, ...otherFields }, requestBody(true, combinedHistory));
+    assert.deepEqual(actualInput.filter(item => item.role !== 'assistant'), [...protectedItems.slice(0, 3), ...parallel, protectedItems[3]]);
+    const correction = actualInput.findIndex(item => item.role === 'developer' && item.content === 'later');
+    assert.match(actualInput[correction - 1].content, /before correction 19/);
+    assert.doesNotMatch(actualInput[correction - 1].content, /after correction/);
+    assert.match(actualInput[correction + 1].content, /after correction 0/);
+    assert.doesNotMatch(actualInput[correction + 1].content, /before correction/);
+    assert.equal(Number(combinedHit.contentLength), Buffer.byteLength(combinedHit.rawBody));
+    assert.ok(actualInput.length <= 10);
+
+    const originalSettings = await effective();
+    for (const invalid of [{ enabled: 'false' }, { maxInputItems: 0 }, { minInputItems: 11 }, { maxBodyBytes: 1.5 }]) {
+      assert.equal(await update(invalid), 400);
+    }
+    // A directory in place of the private staging file forces a write failure on all platforms.
+    const occupied = path.join(tempRoot, `.config.json.${p.pid}.tmp`);
+    fs.mkdirSync(occupied);
+    try {
+      assert.equal(await update({ enabled: false }), 500);
+      assert.deepEqual(saved(), originalSettings);
+      assert.deepEqual(await effective(), originalSettings, 'failed save must not change active compaction');
+    } finally { fs.rmdirSync(occupied); }
+
+    const large = requestBody(false, history(15));
+    const ambiguous = { ...large, messages: chat.messages };
+    const shortAmbiguous = { ...requestBody(false, history(2)), messages: chat.messages.slice(0, 2) };
+    for (const [scenario, raw, expectedHits] of [
+      ['duplicate', JSON.stringify(large).replace('"input":', '"in\\u0070ut":[],"input":'), 0],
+      ['ambiguous', JSON.stringify(ambiguous), 0],
+      ['ambiguous-chat-long', JSON.stringify({ ...ambiguous, input: [] }), 0],
+      ['ambiguous-recovery', JSON.stringify(shortAmbiguous), 1],
+      ['orphan', JSON.stringify(requestBody(false, [...history(12), parallel[2]])), 0],
+      ['nested-tool', JSON.stringify(requestBody(false, [...history(12),
+        { role: 'assistant', content: [{ type: 'server_tool_use', id: 's' }] },
+        { role: 'assistant', content: [{ type: 'web_search_tool_result', tool_use_id: 's' }] }])), 0],
+    ]) {
+      const response = await postRaw(scenario, raw);
+      assert.equal(response.status, 413, scenario);
+      assert.equal((await response.json()).error.code, 'relay_context_too_large', scenario);
+      assert.equal(recordsFor(scenario).length, expectedHits, scenario);
+      if (expectedHits) assert.equal(recordsFor(scenario)[0].rawBody, raw);
+    }
+
+    const disabled = { enabled: false, llmSummary: false, preserveFirstUserTurn: false, preserveAllUserTurns: false };
+    assert.equal(await update(disabled), 200);
+    assert.deepEqual(saved(), { ...originalSettings, ...disabled });
+    assert.deepEqual(await effective(), saved());
+    const raw = JSON.stringify(large, null, 2);
+    const passthrough = await postRaw('disabled', raw);
+    assert.equal(passthrough.status, 200);
+    await passthrough.json();
+    assert.equal(recordsFor('disabled')[0].rawBody, raw);
   } finally {
     try { p.kill(); } catch {}
     try { upstream.srv.close(); upstream.srv.closeAllConnections?.(); } catch {}
-    try { fs.rmSync(config, { force: true }); fs.rmSync(log, { force: true }); } catch {}
+    fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 3 });
   }
 });
 
