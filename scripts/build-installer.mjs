@@ -16,11 +16,15 @@ const updateOutPath = path.join(repoRoot, 'update-abdo-proxy.ps1');
 
 const serverMjs = fs.readFileSync(path.join(repoRoot, 'src', 'server.mjs'), 'utf8');
 const dashboardMjs = fs.readFileSync(path.join(repoRoot, 'src', 'dashboard.mjs'), 'utf8');
+const compactionMjs = fs.readFileSync(path.join(repoRoot, 'src', 'compaction.mjs'), 'utf8');
+const summaryMjs = fs.readFileSync(path.join(repoRoot, 'src', 'summary.mjs'), 'utf8');
 const dashboardHtml = fs.readFileSync(path.join(repoRoot, 'public', 'dashboard.html'), 'utf8');
 
 for (const [name, txt] of [
   ['src/server.mjs', serverMjs],
   ['src/dashboard.mjs', dashboardMjs],
+  ['src/compaction.mjs', compactionMjs],
+  ['src/summary.mjs', summaryMjs],
   ['public/dashboard.html', dashboardHtml],
 ]) {
   if (/^'@/m.test(txt)) {
@@ -35,6 +39,8 @@ const toCrlf = (s) => s.replace(/\r?\n/g, '\r\n');
 const payloads = {
   server: toCrlf(serverMjs),
   dashboard: toCrlf(dashboardMjs),
+  compaction: toCrlf(compactionMjs),
+  summary: toCrlf(summaryMjs),
   html: toCrlf(dashboardHtml),
 };
 
@@ -556,7 +562,7 @@ function Backup-ExistingInstall([string]$Dir) {
     $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
     $backupDir = Join-Path (Join-Path $Dir "backups") "update-$stamp"
     New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
-    foreach ($name in @("server.mjs", "dashboard.mjs", "dashboard.html", "config.json", "start-hidden.vbs", "start-dashboard-hidden.vbs", "start-abdo-proxy.vbs")) {
+    foreach ($name in @("server.mjs", "compaction.mjs", "summary.mjs", "dashboard.mjs", "dashboard.html", "config.json", "start-hidden.vbs", "start-dashboard-hidden.vbs", "start-abdo-proxy.vbs")) {
         $src = Join-Path $Dir $name
         if (Test-Path -LiteralPath $src) {
             Copy-Item -LiteralPath $src -Destination (Join-Path $backupDir $name) -Force
@@ -904,12 +910,22 @@ $dashboardJsContent = @'
 ${payloads.dashboard}
 '@
 
+$compactionJsContent = @'
+${payloads.compaction}
+'@
+
+$summaryJsContent = @'
+${payloads.summary}
+'@
+
 $dashboardHtmlContent = @'
 ${payloads.html}
 '@
 
 [IO.File]::WriteAllText((Join-Path $InstallDir "server.mjs"), $serverJsContent, $utf8NoBom)
 [IO.File]::WriteAllText((Join-Path $InstallDir "dashboard.mjs"), $dashboardJsContent, $utf8NoBom)
+[IO.File]::WriteAllText((Join-Path $InstallDir "compaction.mjs"), $compactionJsContent, $utf8NoBom)
+[IO.File]::WriteAllText((Join-Path $InstallDir "summary.mjs"), $summaryJsContent, $utf8NoBom)
 [IO.File]::WriteAllText((Join-Path $InstallDir "dashboard.html"), $dashboardHtmlContent, $utf8NoBom)
 
 $nodeExeVbs = $nodeExe.Replace('"', '""')

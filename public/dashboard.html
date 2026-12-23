@@ -892,11 +892,26 @@
   <header class="modal-head">
     <div>
       <div class="eyebrow">dashboard settings</div>
-      <h3 id="settingsModalTitle">Windows startup &amp; shortcuts</h3>
+      <h3 id="settingsModalTitle">Proxy settings</h3>
     </div>
     <button class="icon-btn" id="settingsModalClose" type="button" aria-label="Close settings">×</button>
   </header>
   <div class="modal-body settings-body">
+    <section class="settings-card">
+      <div class="settings-card-main">
+        <div class="settings-card-title">Conversation compaction</div>
+        <div class="settings-card-desc">Summarizes older self-contained request history when it approaches the configured item or byte limit, then retries the request with the compacted history.</div>
+        <div class="form-row-2" style="margin-top:10px">
+          <label class="field"><span class="field-label">Max history items</span><input id="settingsMaxInputItems" type="number" min="3" step="1"></label>
+          <label class="field"><span class="field-label">Minimum items</span><input id="settingsMinInputItems" type="number" min="1" step="1"></label>
+          <label class="field"><span class="field-label">Max body bytes</span><input id="settingsMaxBodyBytes" type="number" min="1" step="1"></label>
+          <label class="field"><span class="field-label">Summary timeout (ms)</span><input id="settingsSummaryTimeoutMs" type="number" min="1" step="1"></label>
+        </div>
+        <label class="check-row"><input id="settingsCompactionEnabled" type="checkbox"><span>Enable automatic compaction</span></label>
+        <label class="check-row"><input id="settingsLlmSummary" type="checkbox"><span>Generate an LLM summary when compacting</span></label>
+        <button class="mini-btn" id="settingsSaveCompaction" type="button">Save compaction settings</button>
+      </div>
+    </section>
     <div class="form-note" id="settingsUnsupported" hidden>Automatic startup and shortcut controls are available on Windows only.</div>
     <section class="settings-card" id="settingsStartupCard">
       <div class="settings-card-main">
@@ -1968,6 +1983,24 @@
     const info = settingsState.info;
     const supported = !!(info && info.windows);
     const locked = settingsState.busy || settingsState.loading;
+    const compaction = info && info.compaction ? info.compaction : null;
+    const compactionFields = [
+      ['settingsMaxInputItems', 'maxInputItems'],
+      ['settingsMinInputItems', 'minInputItems'],
+      ['settingsMaxBodyBytes', 'maxBodyBytes'],
+      ['settingsSummaryTimeoutMs', 'summaryTimeoutMs'],
+    ];
+    for (const [id, key] of compactionFields) {
+      const input = $(id);
+      if (compaction && document.activeElement !== input) input.value = compaction[key] ?? '';
+      input.disabled = locked || !compaction;
+    }
+    for (const [id, key] of [['settingsCompactionEnabled', 'enabled'], ['settingsLlmSummary', 'llmSummary']]) {
+      const input = $(id);
+      if (compaction && document.activeElement !== input) input.checked = compaction[key] !== false;
+      input.disabled = locked || !compaction;
+    }
+    $('settingsSaveCompaction').disabled = locked || !compaction;
     const toggle = $('settingsStartupToggle');
     const status = $('settingsStartupStatus');
     const scBtn = $('settingsCreateShortcuts');
@@ -2045,6 +2078,34 @@
       setSettingsError('Could not read Windows settings: ' + (e && e.message ? e.message : String(e)));
     } finally {
       settingsState.loading = false;
+      renderSettings();
+    }
+  }
+  async function saveCompactionSettings() {
+    if (settingsState.busy || settingsState.loading || !settingsState.info) return;
+    const values = {
+      enabled: $('settingsCompactionEnabled').checked,
+      llmSummary: $('settingsLlmSummary').checked,
+      maxInputItems: Number($('settingsMaxInputItems').value),
+      minInputItems: Number($('settingsMinInputItems').value),
+      maxBodyBytes: Number($('settingsMaxBodyBytes').value),
+      summaryTimeoutMs: Number($('settingsSummaryTimeoutMs').value),
+    };
+    const positive = ['maxInputItems', 'minInputItems', 'maxBodyBytes', 'summaryTimeoutMs'];
+    if (positive.some((key) => !Number.isInteger(values[key]) || values[key] < 1) || values.minInputItems > values.maxInputItems) {
+      setSettingsError('Enter positive whole numbers. Minimum items cannot exceed maximum history items.');
+      return;
+    }
+    settingsState.busy = true;
+    setSettingsError('');
+    renderSettings();
+    try {
+      settingsState.info = await apiJson('/api/settings', 'POST', { compaction: values });
+      showToast('Conversation compaction settings saved.');
+    } catch (e) {
+      setSettingsError('Could not save compaction settings: ' + (e && e.message ? e.message : String(e)));
+    } finally {
+      settingsState.busy = false;
       renderSettings();
     }
   }
@@ -2200,6 +2261,7 @@
   $('settingsDone').addEventListener('click', closeSettingsModal);
   $('settingsStartupToggle').addEventListener('change', onStartupToggleChange);
   $('settingsCreateShortcuts').addEventListener('click', createShortcutsFromSettings);
+  $('settingsSaveCompaction').addEventListener('click', saveCompactionSettings);
   $('addProviderBtn').addEventListener('click', () => openProviderModal(null));
   $('providerModalClose').addEventListener('click', closeProviderModal);
   $('providerModalBackdrop').addEventListener('click', closeProviderModal);

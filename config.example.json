@@ -5,6 +5,17 @@
   "blockedModels": [
     "gpt-6-luna"
   ],
+  "compaction": {
+    "enabled": true,
+    "maxInputItems": 120,
+    "minInputItems": 40,
+    "llmSummary": true,
+    "summaryMaxOutputTokens": 400,
+    "summaryTimeoutMs": 10000,
+    "maxBodyBytes": 1500000,
+    "preserveFirstUserTurn": true,
+    "preserveAllUserTurns": true
+  },
   "modes": [
     {
       "name": "primary",

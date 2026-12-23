@@ -41,6 +41,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { compactBody } from './summary.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -56,6 +57,17 @@ const DEFAULTS = {
   userAgent: 'codex_cli_rs/0.159.0',
   originator: 'codex_cli_rs',
   version: '0.159.0',
+  compaction: {
+    enabled: true,
+    maxInputItems: 120,
+    minInputItems: 40,
+    llmSummary: true,
+    summaryMaxOutputTokens: 400,
+    summaryTimeoutMs: 10000,
+    maxBodyBytes: 1500000,
+    preserveFirstUserTurn: true,
+    preserveAllUserTurns: true,
+  },
   // Max time to wait for upstream response headers for one attempt.
   headerTimeoutMs: 180000,
   // Once upstream sent SSE headers but before any real content arrives, max
@@ -200,6 +212,7 @@ function loadConfig() {
   const env = process.env;
   if (env.CHATFLOWAI_GLOBAL_BLOCKED_MODELS !== undefined) cfg.blockedModels = env.CHATFLOWAI_GLOBAL_BLOCKED_MODELS;
   cfg.globalBlockedModels = normalizeModelList(cfg.blockedModels);
+  cfg.compaction = { ...DEFAULTS.compaction, ...(fileCfg.compaction || {}) };
   if (env.CHATFLOWAI_PROXY_HOST) cfg.host = env.CHATFLOWAI_PROXY_HOST;
   if (env.CHATFLOWAI_PROXY_PORT) cfg.port = Number(env.CHATFLOWAI_PROXY_PORT);
   if (env.CHATFLOWAI_PROXY_LOG) cfg.logFile = env.CHATFLOWAI_PROXY_LOG;
@@ -378,6 +391,7 @@ function getPlatformSettingsInfo() {
   return {
     platform: process.platform,
     windows: IS_WINDOWS,
+    compaction: { ...cfg.compaction },
     startup: getStartupInfo(),
     shortcuts: getShortcutInfo(),
   };
@@ -550,6 +564,7 @@ function publicModeInfo() {
     activeUpstream: active.name,
     upstream: active.baseUrl,
     globalBlockedModels: [...(cfg.globalBlockedModels || [])],
+    compaction: Object.fromEntries(Object.keys(DEFAULTS.compaction).map(key => [key, cfg.compaction[key]])),
     modes,
     upstreams: modes, // legacy alias
   };
@@ -654,6 +669,7 @@ function persistRuntimeConfig() {
   if (next.blockedModels === undefined && process.env.CHATFLOWAI_GLOBAL_BLOCKED_MODELS === undefined) {
     next.blockedModels = [...(cfg.globalBlockedModels || [])];
   }
+  next.compaction = { ...DEFAULTS.compaction, ...cfg.compaction };
   next.defaultMode = defaultModeName;
   next.modes = cfg.upstreams.map(modeToDisk);
   delete next.upstreams;
@@ -759,6 +775,7 @@ function classifyError(err, fallbackText = '') {
   const type = String(err?.type ?? '').toLowerCase();
   const msg = String(err?.message ?? fallbackText ?? '').toLowerCase();
   const hay = `${code} ${type} ${msg}`;
+  if (isTurnLimitError(hay)) return { retryable: false, turnLimit: true, detail: 'session_turn_limit_exceeded' };
   const hit = [...cfg.retryCodes].some((c) => hay.includes(c));
   if (hit) return { retryable: true, detail: code || type || 'transient' };
   if (/overload|rate.?limit|too many|queue.?full|temporar|try again|timed? ?out|capacity|unavailable|internal error|server error|bad gateway/.test(hay)) {
@@ -787,6 +804,30 @@ function parseErrorBody(text) {
     return { error: err, code: String(err?.code ?? ''), type: String(err?.type ?? ''), message: String(err?.message ?? '') };
   } catch {
     return { error: null, code: '', type: '', message: String(text || '').slice(0, 300) };
+  }
+}
+
+function isTurnLimitError(text) {
+  return /session_turn_limit_exceeded|\b\d+\s*model\s*turns\b|\d+\s*轮|(?:session|会话)[^\r\n]{0,40}达到上限/i.test(String(text || ''));
+}
+
+async function compactRequestBuffer(bodyBuf, upstream, reason, signal, req) {
+  if (!cfg.compaction.enabled || req.method !== 'POST' || !/^\/v1\/(responses|chat\/completions)(?:\?|$)/.test(req.url)) return null;
+  let body;
+  try { body = JSON.parse(bodyBuf.toString('utf8')); } catch { return null; }
+  if (!body || Array.isArray(body) || typeof body.model !== 'string') return null;
+  const forwarded = buildUpstreamHeaders(req, 1, upstream);
+  const headers = { accept: 'text/event-stream', 'content-type': 'application/json' };
+  for (const name of ['authorization', 'api-key', 'x-api-key', 'openai-organization', 'openai-project', 'user-agent', 'originator', 'version']) {
+    if (forwarded[name]) headers[name] = forwarded[name];
+  }
+  try {
+    return await compactBody(body, {
+      settings: cfg.compaction, bodyBuf, signal, headers,
+      target: buildTargetUrl('/v1/responses', upstream),
+    }, reason);
+  } catch {
+    return null; // No safe cut or summary failure: preserve normal relay behavior.
   }
 }
 
@@ -977,7 +1018,7 @@ function failureEventInfo(ev) {
   const j = ev.json || {};
   const err = j.error && typeof j.error === 'object' ? j.error : j.response?.error || { message: j.message, code: j.code, type: j.type };
   const c = classifyError(err, ev.dataText);
-  return { retryable: c.retryable, detail: c.detail || ev.type, error: err };
+  return { retryable: c.retryable, turnLimit: !!c.turnLimit, detail: c.detail || ev.type, error: err };
 }
 
 // ---------------------------------------------------------------------------
@@ -1033,6 +1074,7 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
   let attempt = 0;
   let terminalSeen = false;
   let terminalType = '';
+  let compacted = false;
   let bytesToClient = 0;
 
   const method = req.method || 'POST';
@@ -1174,7 +1216,20 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
         const code = parsed.code || parsed.type || '';
         stats.statuses.push(summarizeErrorText(status, text));
 
-        if (isRetryableStatus(status) || isRetryableErrorCode(parsed.error)) {
+        const turnLimit = isTurnLimitError(`${code} ${parsed.message}`);
+        if (!compacted && turnLimit) {
+          const compactedBody = await compactRequestBuffer(bodyBuf, up, 'turn-limit', clientAbort.signal, req);
+          if (compactedBody) {
+            bodyBuf = compactedBody;
+            compacted = true;
+            stats.retries++;
+            stats.compaction = 'turn-limit';
+            logEvent({ id: stats.id, event: 'compaction', reason: 'turn-limit', mode: up.name });
+            continue;
+          }
+        }
+
+        if (!turnLimit && (isRetryableStatus(status) || isRetryableErrorCode(parsed.error))) {
           const retryAfter = upstreamRes.headers.get('retry-after');
           lastFailure = summarizeErrorText(status, text) + (parsed.message ? ` "${parsed.message.slice(0, 80)}"` : '');
           logEvent({ id: stats.id, event: 'retry', attempt, mode: up.name, model: stats.upstreamModel || stats.model, status, code, reason: parsed.message.slice(0, 120), ms: Math.round(nowMs() - tAttempt) });
@@ -1330,7 +1385,19 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
 
             if (ev.type === 'error' || ev.type === 'response.failed') {
               const info = failureEventInfo(ev);
-              if (info && info.retryable) {
+              if (info?.turnLimit && !compacted) {
+                clearTimeout(stallTimer);
+                const compactedBody = await compactRequestBuffer(bodyBuf, up, 'turn-limit', clientAbort.signal, req);
+                if (compactedBody) {
+                  bodyBuf = compactedBody;
+                  compacted = true;
+                  stats.compaction = 'turn-limit';
+                  logEvent({ id: stats.id, event: 'compaction', reason: 'turn-limit', mode: up.name });
+                  retryThisAttempt = { reason: 'sse turn limit; compacted history', status: 200, code: info.detail };
+                  break;
+                }
+              }
+              if (info?.retryable) {
                 retryThisAttempt = { reason: `sse ${ev.type} ${info.detail}`, status: 200, code: info.detail };
                 break;
               }
@@ -1442,6 +1509,7 @@ async function relayBuffered(ctx, req, res, bodyBuf) {
   const target = buildTargetUrl(req.url, up);
   const upstreamHeaders = buildUpstreamHeaders(req, bodyBuf.length, up);
   let lastErrorText = '';
+  let compacted = false;
 
   try {
     while (!clientAbort.signal.aborted) {
@@ -1516,7 +1584,20 @@ async function relayBuffered(ctx, req, res, bodyBuf) {
       unlink();
       if (clientAbort.signal.aborted) break;
       const parsed = parseErrorBody(text);
-      if (isRetryableStatus(upstreamRes.status) || isRetryableErrorCode(parsed.error)) {
+      const turnLimit = isTurnLimitError(`${parsed.code} ${parsed.type} ${parsed.message}`);
+      if (!compacted && turnLimit) {
+        const compactedBody = await compactRequestBuffer(bodyBuf, up, 'turn-limit', clientAbort.signal, req);
+        if (compactedBody) {
+          bodyBuf = compactedBody;
+          compacted = true;
+          stats.retries++;
+          stats.statuses.push(summarizeErrorText(upstreamRes.status, text));
+          stats.compaction = 'turn-limit';
+          logEvent({ id: stats.id, event: 'compaction', reason: 'turn-limit', mode: up.name });
+          continue;
+        }
+      }
+      if (!turnLimit && (isRetryableStatus(upstreamRes.status) || isRetryableErrorCode(parsed.error))) {
         lastErrorText = summarizeErrorText(upstreamRes.status, text);
         stats.statuses.push(lastErrorText);
         logEvent({ id: stats.id, event: 'retry', attempt, mode: up.name, model: stats.upstreamModel || stats.model, status: upstreamRes.status, reason: lastErrorText, ms: Math.round(nowMs() - tAttempt) });
@@ -1572,6 +1653,7 @@ function compactSummary(stats) {
     outcome: stats.outcome || 'unknown',
     attempts: stats.attempts,
     retries: stats.retries,
+    compaction: stats.compaction,
     statuses: stats.statuses,
     httpStatusToClient: stats.httpStatusToClient,
     headerMs: stats.headerMs != null ? Math.round(stats.headerMs) : undefined,
@@ -1670,6 +1752,7 @@ const server = http.createServer(async (req, res) => {
     const hasOwn = (key) => Object.prototype.hasOwnProperty.call(parsed, key);
     const hasStartup = hasOwn('startup');
     const hasShortcuts = hasOwn('createShortcuts');
+    const hasCompaction = hasOwn('compaction');
     if (hasStartup && typeof parsed.startup !== 'boolean') {
       sendJson(res, 400, { ok: false, error: 'startup must be true or false' });
       return;
@@ -1679,17 +1762,32 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     const createShortcuts = parsed.createShortcuts === true;
-    if (!hasStartup && !createShortcuts) {
+    if (hasCompaction) {
+      const next = parsed.compaction;
+      if (!next || typeof next !== 'object' || Array.isArray(next)) { sendJson(res, 400, { ok: false, error: 'compaction must be an object' }); return; }
+      const boolKeys = ['enabled', 'llmSummary', 'preserveFirstUserTurn', 'preserveAllUserTurns'];
+      for (const key of boolKeys) if (next[key] !== undefined && typeof next[key] !== 'boolean') { sendJson(res, 400, { ok: false, error: `${key} must be true or false` }); return; }
+      const numKeys = ['maxInputItems', 'minInputItems', 'summaryMaxOutputTokens', 'summaryTimeoutMs', 'maxBodyBytes'];
+      for (const key of numKeys) if (next[key] !== undefined && (!Number.isInteger(next[key]) || next[key] < 1)) { sendJson(res, 400, { ok: false, error: `${key} must be a positive integer` }); return; }
+      const candidate = { ...cfg.compaction, ...Object.fromEntries([...boolKeys, ...numKeys].filter(key => next[key] !== undefined).map(key => [key, next[key]])) };
+      if (candidate.minInputItems > candidate.maxInputItems) {
+        sendJson(res, 400, { ok: false, error: 'minInputItems cannot exceed maxInputItems' });
+        return;
+      }
+      cfg.compaction = candidate;
+    }
+    if (!hasStartup && !createShortcuts && !hasCompaction) {
       sendJson(res, 400, { ok: false, error: 'nothing to update: send {"startup":true|false} and/or {"createShortcuts":true}' });
       return;
     }
     try {
+      if (hasCompaction) persistRuntimeConfig();
       if (hasStartup) setStartupEnabled(parsed.startup);
       if (createShortcuts) createShortcutFiles();
     } catch (e) {
       logEvent({
         event: 'settings_update_failed',
-        action: hasStartup && createShortcuts ? 'startup+shortcuts' : hasStartup ? 'startup' : 'shortcuts',
+        action: hasCompaction ? 'compaction' : hasStartup && createShortcuts ? 'startup+shortcuts' : hasStartup ? 'startup' : 'shortcuts',
         error: String(e?.message || e).slice(0, 200),
       });
       sendJson(res, e.httpStatus || 500, { ok: false, error: String(e?.message || 'could not update Windows settings') });
@@ -1706,6 +1804,7 @@ const server = http.createServer(async (req, res) => {
       changed: {
         ...(hasStartup ? { startup: parsed.startup } : {}),
         ...(createShortcuts ? { shortcuts: true } : {}),
+        ...(hasCompaction ? { compaction: cfg.compaction } : {}),
       },
       ...getPlatformSettingsInfo(),
     });
@@ -2024,6 +2123,20 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     stats.upstreamModel = upstreamModel;
+
+    // Compact long self-contained histories before the first upstream attempt.
+    // The operation mutates only the request copy and leaves the client's
+    // response/session identifiers untouched. Requests with a stored response
+    // reference are intentionally forwarded unchanged because their history is
+    // owned by the upstream service.
+    if (isJson) {
+      const proactiveBody = await compactRequestBuffer(outBody, requestMode, 'proactive', clientAbort.signal, req);
+      if (proactiveBody) {
+        outBody = proactiveBody;
+        stats.compaction = 'proactive';
+        logEvent({ id: stats.id, event: 'compaction', reason: 'proactive', mode: requestMode.name });
+      }
+    }
 
     if (isStreaming) {
       await relayStreaming({ stats, clientAbort, mode: requestMode }, req, res, outBody);

@@ -381,8 +381,10 @@ function startAuxMock(handler) {
       auth: req.headers.authorization,
       stream: body?.stream === true,
       bodyModel: body?.model ?? null,
+      bodyItems: Array.isArray(body?.input) ? body.input.length : Array.isArray(body?.messages) ? body.messages.length : null,
       scenarioA: req.headers['x-scenario-a'] || '',
       scenarioB: req.headers['x-scenario-b'] || '',
+      compactionScenario: req.headers['x-compaction-scenario'] || '',
     };
     records.push(rec);
     handler(req, res, rec);
@@ -396,6 +398,8 @@ function nonstreamJson(res) {
 }
 
 test('two modes: primary default, backup explicit, own models & keys, strict errors, switch API', async () => {
+  const localConfig = path.join(__dirname, '..', 'src', 'config.json');
+  const beforeConfig = fs.existsSync(localConfig) ? fs.readFileSync(localConfig) : null;
   const a = await startAuxMock((req, res, rec) => {
     const sc = rec.scenarioA || 'ok';
     if (sc === '401') {
@@ -681,7 +685,7 @@ test('two modes: primary default, backup explicit, own models & keys, strict err
     assert.equal((await parseJsonOrFail(await fetch(`${AUX_PROXY}/__chatflowai/upstream`))).mode, 'primary');
     assert.equal((await parseJsonOrFail(await fetch(`${AUX_PROXY}/__chatflowai/modes`))).modes.length, 2);
     assert.equal(JSON.parse(fs.readFileSync(AUX_CONFIG, 'utf8')).defaultMode, 'primary');
-    assert.equal(fs.existsSync(path.join(__dirname, '..', 'src', 'config.json')), false, 'tests must not write repo src/config.json');
+    assert.deepEqual(fs.existsSync(localConfig) ? fs.readFileSync(localConfig) : null, beforeConfig, 'tests must not write repo src/config.json');
   } finally {
     try { aux.kill(); } catch {}
     try { a.srv.close(); a.srv.closeAllConnections?.(); } catch {}
@@ -1314,6 +1318,9 @@ test('dashboard settings API controls Windows startup, creates real shortcuts, v
     ? path.join(__dirname, '..', 'public', 'dashboard.html')
     : path.join(__dirname, 'dashboard.html');
   fs.copyFileSync(serverFile, path.join(installDir, 'server.mjs'));
+  for (const file of ['compaction.mjs', 'summary.mjs']) {
+    fs.copyFileSync(path.join(path.dirname(serverFile), file), path.join(installDir, file));
+  }
   fs.copyFileSync(dashFile, path.join(installDir, 'dashboard.mjs'));
   fs.copyFileSync(htmlFile, path.join(installDir, 'dashboard.html'));
   for (const launcher of ['start-hidden.vbs', 'start-dashboard-hidden.vbs', 'start-abdo-proxy.vbs']) {
@@ -1468,6 +1475,90 @@ test('dashboard settings API controls Windows startup, creates real shortcuts, v
     await sleep(100);
     try { spawnSync('reg.exe', ['delete', regKey, '/f'], { encoding: 'utf8', windowsHide: true }); } catch {}
     try { fs.rmSync(tempRoot, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('compaction proactively reduces history and recovers buffered and SSE turn limits', async () => {
+  const upstream = await startAuxMock((req, res, rec) => {
+    const scenario = req.headers['x-compaction-scenario'] || 'proactive';
+    const seen = upstream.records.filter((item) => item.compactionScenario === scenario).length;
+    if (scenario === 'buffered-turn-limit' && seen === 1) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { code: 'session_turn_limit_exceeded', message: 'session turn limit exceeded', type: 'invalid_request_error' } }));
+      return;
+    }
+    if (scenario === 'sse-turn-limit' && seen === 1) {
+      sseHeaders(res);
+      writePrelude(res);
+      ev(res, 'error', { code: 'session_turn_limit_exceeded', message: 'session turn limit exceeded' });
+      res.end();
+      return;
+    }
+    if (rec.stream) writeFullOk(res, scenario);
+    else nonstreamJson(res);
+  });
+  const port = 18814;
+  const log = path.join(os.tmpdir(), `abdo-proxy-compaction-${process.pid}.log`);
+  const config = path.join(os.tmpdir(), `abdo-proxy-compaction-${process.pid}.json`);
+  fs.writeFileSync(config, JSON.stringify({
+    host: '127.0.0.1', port, logFile: log,
+    compaction: {
+      enabled: true, maxInputItems: 4, minInputItems: 2, llmSummary: false,
+      summaryMaxOutputTokens: 32, summaryTimeoutMs: 1000, maxBodyBytes: 1500000,
+      preserveFirstUserTurn: true, preserveAllUserTurns: true,
+    },
+    modes: [{ name: 'compact', baseUrl: `http://127.0.0.1:${upstream.port}/v1`, bearerToken: 'mock-compaction-token' }],
+    defaultMode: 'compact',
+  }, null, 2));
+  const serverFile = path.join(__dirname, '..', 'src', 'server.mjs');
+  const p = spawn(process.execPath, [serverFile], {
+    env: { ...process.env, ABDO_PROXY_CONFIG: config, CHATFLOWAI_PROXY_PORT: String(port), CHATFLOWAI_PROXY_LOG: log },
+    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+  });
+  const waitProxy = async () => {
+    const started = Date.now();
+    for (;;) {
+      try { if ((await fetch(`http://127.0.0.1:${port}/__chatflowai/health`)).ok) return; } catch {}
+      if (Date.now() - started > 8000) throw new Error('compaction proxy did not start');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  };
+  const history = (count = 8) => Array.from({ length: count }, (_, i) => ({
+    type: 'message', role: 'user', content: [{ type: 'input_text', text: `history-${i}` }],
+  }));
+  const postCompaction = async (scenario, stream) => fetch(`http://127.0.0.1:${port}/v1/responses`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer local', 'Content-Type': 'application/json', 'x-compaction-scenario': scenario },
+    body: JSON.stringify({ model: 'gpt-6.3-astra', input: history(), stream }),
+  });
+  try {
+    await waitProxy();
+    const proactive = await postCompaction('proactive', false);
+    assert.equal(proactive.status, 200);
+    assert.equal(upstream.records[0].compactionScenario, 'proactive');
+    assert.ok(upstream.records[0].bodyItems < 8, 'proactive compaction must reduce the input history');
+
+    const buffered = await postCompaction('buffered-turn-limit', false);
+    assert.equal(buffered.status, 200);
+    assert.equal((await buffered.json()).status, 'completed');
+    const bufferedHits = upstream.records.filter((item) => item.compactionScenario === 'buffered-turn-limit');
+    assert.equal(bufferedHits.length, 2);
+    assert.ok(bufferedHits[1].bodyItems < 8, 'buffered recovery must retry with compacted history');
+
+    const streamed = await postCompaction('sse-turn-limit', true);
+    assert.equal(streamed.status, 200);
+    assert.match(await streamed.text(), /response\.completed/);
+    const streamHits = upstream.records.filter((item) => item.compactionScenario === 'sse-turn-limit');
+    assert.equal(streamHits.length, 2);
+    assert.ok(streamHits[1].bodyItems < 8, 'SSE recovery must retry with compacted history');
+
+    const settings = await (await fetch(`http://127.0.0.1:${port}/__chatflowai/settings`)).json();
+    assert.equal(settings.compaction.enabled, true);
+    assert.equal(settings.compaction.llmSummary, false);
+  } finally {
+    try { p.kill(); } catch {}
+    try { upstream.srv.close(); upstream.srv.closeAllConnections?.(); } catch {}
+    try { fs.rmSync(config, { force: true }); fs.rmSync(log, { force: true }); } catch {}
   }
 });
 

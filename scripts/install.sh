@@ -28,6 +28,7 @@ echo "  [OK] Node.js $(node -v)"
 
 mkdir -p "$INSTALL_DIR" "$CODEX_DIR"
 cp "$REPO_DIR/src/server.mjs" "$INSTALL_DIR/server.mjs"
+cp "$REPO_DIR/src/compaction.mjs" "$REPO_DIR/src/summary.mjs" "$INSTALL_DIR/"
 cp "$REPO_DIR/src/dashboard.mjs" "$INSTALL_DIR/dashboard.mjs"
 cp "$REPO_DIR/public/dashboard.html" "$INSTALL_DIR/dashboard.html"
 echo "  [OK] Copied runtime files -> $INSTALL_DIR"
@@ -54,6 +55,17 @@ let cfg = {
   port: Number(process.env.PORT || 8787),
   defaultMode: process.env.P_NAME,
   blockedModels: ["gpt-6-luna"],
+  compaction: {
+    enabled: true,
+    maxInputItems: 120,
+    minInputItems: 40,
+    llmSummary: true,
+    summaryMaxOutputTokens: 400,
+    summaryTimeoutMs: 10000,
+    maxBodyBytes: 1500000,
+    preserveFirstUserTurn: true,
+    preserveAllUserTurns: true,
+  },
   modes: [],
   headerTimeoutMs: 180000,
   precommitStallTimeoutMs: 120000,
