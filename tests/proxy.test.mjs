@@ -12,6 +12,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROXY_PORT = 18799;
 const PROXY = `http://127.0.0.1:${PROXY_PORT}`;
 const LOG = path.join(os.tmpdir(), `chatflowai-proxy-test-${process.pid}.log`);
+// Every spawned proxy in this file must be isolated from the repo's runtime
+// src/config.json (which holds production providers and tuning in live
+// checkouts). A non-existent explicit path makes loadConfig() use DEFAULTS.
+const ISOLATED_CONFIG = path.join(os.tmpdir(), `chatflowai-proxy-test-config-${process.pid}.json`);
 
 const hits = {};
 let mock;
@@ -117,6 +121,44 @@ function startMock() {
           return;
         case 'always-429':
           return queueFull(res);
+        case 'always-503':
+        case 'always-503-buffered':
+        case 'always-503-budget':
+          res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: { code: 'api_error', message: 'Service temporarily unavailable', type: 'service_unavailable' } }));
+          return;
+        case '503-service-paused':
+        case '503-service-paused-buffered':
+          res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: { code: 'service_paused', message: 'Upstream account paused', type: 'service_paused' } }));
+          return;
+        case '502-upstream-unauthorized':
+          res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: { code: 'upstream_unauthorized', message: 'Upstream rejected credentials', type: 'upstream_unauthorized' } }));
+          return;
+        case '503-then-paused':
+          res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(n === 1
+            ? { error: { code: 'service_unavailable', message: 'busy', type: 'server_error' } }
+            : { error: { code: 'service_paused', message: 'Upstream account paused', type: 'service_paused' } }));
+          return;
+        case 'sse-error-budget':
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          ev(res, 'response.created', { sequence_number: 0, response: { id: 'resp_bad', status: 'in_progress' } });
+          ev(res, 'error', { code: 'server_error', message: 'upstream overloaded', param: null });
+          res.end();
+          return;
+        case 'empty-stream-budget':
+          sseHeaders(res);
+          writePrelude(res);
+          res.end();
+          return;
+        case 'sse-error-hard':
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          ev(res, 'response.created', { sequence_number: 0, response: { id: 'resp_bad', status: 'in_progress' } });
+          ev(res, 'error', { code: 'service_paused', message: 'Upstream account paused', param: null });
+          res.end();
+          return;
         case 'never-respond':
           // hold the connection open; client will abort
           return;
@@ -136,6 +178,7 @@ function startProxy(mockPort) {
     child = spawn(process.execPath, [(fs.existsSync(path.join(__dirname, '..', 'src', 'server.mjs')) ? path.join(__dirname, '..', 'src', 'server.mjs') : path.join(__dirname, 'server.mjs'))], {
       env: {
         ...process.env,
+        ABDO_PROXY_CONFIG: ISOLATED_CONFIG,
         CHATFLOWAI_PROXY_PORT: String(PROXY_PORT),
         CHATFLOWAI_UPSTREAM: `http://127.0.0.1:${mockPort}/v1`,
         CHATFLOWAI_PROXY_LOG: LOG,
@@ -143,6 +186,10 @@ function startProxy(mockPort) {
         CHATFLOWAI_EARLY_GRACE_MS: '600',
         CHATFLOWAI_BACKOFF_INITIAL_MS: '120',
         CHATFLOWAI_BACKOFF_MAX_MS: '500',
+        // Keep the core proxy tests deterministic: at most 2 transient
+        // retries (3 attempts) with no wall-clock budget.
+        CHATFLOWAI_MAX_RETRIES: '2',
+        CHATFLOWAI_RETRY_BUDGET_MS: '0',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
@@ -286,6 +333,192 @@ test('404 whose body says "try again later" is NOT retried (regression)', async 
   const l = lastRequestLog();
   assert.equal(l.outcome, 'upstream_error_relayed');
   assert.equal(l.attempts, 1);
+});
+
+test('hard 503 service_paused stream surfaces committed SSE error without retries', async () => {
+  const r = await post('503-service-paused');
+  assert.equal(r.res.status, 200);
+  const err = r.events.find((e) => e.type === 'error');
+  assert.ok(err, 'expected SSE error event for hard 5xx stream failure');
+  assert.equal(err.error.code, 'service_paused');
+  assert.equal(err.error.status, 503);
+  assert.equal(hits['503-service-paused'], 1);
+  const l = lastRequestLog();
+  assert.equal(l.outcome, 'upstream_error_relayed');
+  assert.equal(l.attempts, 1);
+  assert.equal(l.retries, 0);
+  assert.equal(l.httpStatusToClient, 200);
+});
+
+test('hard 502 upstream_unauthorized stream surfaces committed SSE error without retries', async () => {
+  const r = await post('502-upstream-unauthorized');
+  assert.equal(r.res.status, 200);
+  const err = r.events.find((e) => e.type === 'error');
+  assert.ok(err, 'expected SSE error event for hard 5xx stream failure');
+  assert.equal(err.error.code, 'upstream_unauthorized');
+  assert.equal(err.error.status, 502);
+  assert.equal(hits['502-upstream-unauthorized'], 1);
+  const l = lastRequestLog();
+  assert.equal(l.outcome, 'upstream_error_relayed');
+  assert.equal(l.attempts, 1);
+  assert.equal(l.retries, 0);
+  assert.equal(l.httpStatusToClient, 200);
+});
+
+test('buffered hard 503 service_paused is relayed without retries', async () => {
+  const r = await post('503-service-paused-buffered', { stream: false });
+  assert.equal(r.res.status, 503);
+  assert.equal(JSON.parse(r.text).error.code, 'service_paused');
+  assert.equal(hits['503-service-paused-buffered'], 1);
+  const l = lastRequestLog();
+  assert.equal(l.outcome, 'upstream_error_relayed');
+  assert.equal(l.attempts, 1);
+  assert.equal(l.retries, 0);
+  assert.equal(l.httpStatusToClient, 503);
+});
+
+test('hard service_paused after one retryable 503 is relayed on the committed SSE stream', async () => {
+  const r = await post('503-then-paused');
+  assert.equal(r.res.status, 200);
+  const err = r.events.find((e) => e.type === 'error');
+  assert.ok(err, 'expected SSE error event from hard failure');
+  assert.equal(err.error.code, 'service_paused');
+  assert.equal(hits['503-then-paused'], 2, 'must not retry the hard failure');
+  const l = lastRequestLog();
+  assert.equal(l.outcome, 'upstream_error_relayed');
+  assert.equal(l.attempts, 2);
+  assert.equal(l.retries, 1);
+  assert.equal(l.httpStatusToClient, 200);
+});
+
+test('hard service_paused SSE error event before content is relayed, not retried', async () => {
+  const r = await post('sse-error-hard');
+  assert.equal(r.res.status, 200);
+  const err = r.events.find((e) => e.type === 'error');
+  assert.ok(err, 'expected relayed SSE error event');
+  assert.equal(err.code, 'service_paused');
+  assert.equal(hits['sse-error-hard'], 1);
+  const l = lastRequestLog();
+  assert.equal(l.outcome, 'upstream_failed_event');
+  assert.equal(l.attempts, 1);
+  assert.equal(l.retries, 0);
+});
+
+test('persistent 503 stream exhausts maxRetries and surfaces SSE error', async () => {
+  const r = await post('always-503');
+  assert.equal(r.res.status, 200);
+  const err = r.events.find((e) => e.type === 'error');
+  assert.ok(err, 'expected terminal SSE error event');
+  assert.equal(err.error.code, 'api_error');
+  assert.match(err.error.message, /retry budget exhausted: max_retries/);
+  assert.equal(hits['always-503'], 3);
+  const l = lastRequestLog();
+  assert.equal(l.outcome, 'retry_budget_exhausted');
+  assert.equal(l.retryStopReason, 'max_retries');
+  assert.equal(l.attempts, 3);
+  assert.equal(l.retries, 2);
+  assert.equal(l.httpStatusToClient, 200);
+});
+
+test('persistent 503 buffered exhausts maxRetries and relays the last HTTP error', async () => {
+  const r = await post('always-503-buffered', { stream: false });
+  assert.equal(r.res.status, 503);
+  assert.equal(JSON.parse(r.text).error.code, 'api_error');
+  assert.equal(hits['always-503-buffered'], 3);
+  const l = lastRequestLog();
+  assert.equal(l.outcome, 'retry_budget_exhausted');
+  assert.equal(l.retryStopReason, 'max_retries');
+  assert.equal(l.attempts, 3);
+  assert.equal(l.retries, 2);
+  assert.equal(l.httpStatusToClient, 503);
+});
+
+test('persistent pre-commit SSE retryable errors exhaust maxRetries', async () => {
+  const r = await post('sse-error-budget');
+  assert.equal(r.res.status, 200);
+  const err = r.events.find((e) => e.type === 'error');
+  assert.ok(err, 'expected terminal SSE error event');
+  assert.equal(err.error.code, 'server_error');
+  assert.match(err.error.message, /upstream overloaded \(retry budget exhausted: max_retries\)/);
+  assert.equal(hits['sse-error-budget'], 3);
+  const l = lastRequestLog();
+  assert.equal(l.outcome, 'retry_budget_exhausted');
+  assert.equal(l.retryStopReason, 'max_retries');
+  assert.equal(l.attempts, 3);
+  assert.equal(l.retries, 2);
+});
+
+test('persistent empty pre-commit streams exhaust maxRetries', async () => {
+  const r = await post('empty-stream-budget');
+  assert.equal(r.res.status, 200);
+  const err = r.events.find((e) => e.type === 'error');
+  assert.ok(err, 'expected terminal SSE error event');
+  assert.equal(err.error.code, 'empty_stream');
+  assert.match(err.error.message, /premature EOF before any content/);
+  assert.equal(hits['empty-stream-budget'], 3);
+  const l = lastRequestLog();
+  assert.equal(l.outcome, 'retry_budget_exhausted');
+  assert.equal(l.retryStopReason, 'max_retries');
+  assert.equal(l.attempts, 3);
+  assert.equal(l.retries, 2);
+});
+
+test('retry wall-clock budget stops retrying before maxRetries', async () => {
+  const port = 18802;
+  const proxyUrl = `http://127.0.0.1:${port}`;
+  const budgetLog = path.join(os.tmpdir(), `chatflowai-proxy-budget-test-${process.pid}.log`);
+  try { fs.unlinkSync(budgetLog); } catch {}
+  const p = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'server.mjs')], {
+    env: {
+      ...process.env,
+      ABDO_PROXY_CONFIG: ISOLATED_CONFIG,
+      CHATFLOWAI_PROXY_PORT: String(port),
+      CHATFLOWAI_UPSTREAM: `http://127.0.0.1:${mock.address().port}/v1`,
+      CHATFLOWAI_PROXY_LOG: budgetLog,
+      CHATFLOWAI_HEARTBEAT_MS: '250',
+      CHATFLOWAI_EARLY_GRACE_MS: '600',
+      CHATFLOWAI_BACKOFF_INITIAL_MS: '120',
+      CHATFLOWAI_BACKOFF_MAX_MS: '200',
+      CHATFLOWAI_MAX_RETRIES: '50',
+      CHATFLOWAI_RETRY_BUDGET_MS: '700',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  try {
+    const started = Date.now();
+    for (;;) {
+      try { if ((await fetch(`${proxyUrl}/__chatflowai/health`)).ok) break; } catch {}
+      if (Date.now() - started > 8000) throw new Error('budget test proxy did not start');
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    const before = hits['always-503-budget'] || 0;
+    const res = await fetch(`${proxyUrl}/v1/responses?q=1`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer test-key',
+        'Content-Type': 'application/json',
+        'x-test-scenario': 'always-503-budget',
+      },
+      body: JSON.stringify({ model: 'gpt-6.3-astra', input: 'ping', stream: false }),
+    });
+    const text = await res.text();
+    assert.equal(res.status, 503);
+    assert.equal(JSON.parse(text).error.code, 'api_error');
+    await new Promise((r) => setTimeout(r, 50));
+    const attempts = (hits['always-503-budget'] || 0) - before;
+    const entries = fs.readFileSync(budgetLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const reqs = entries.filter((e) => e.event === 'request');
+    const last = reqs[reqs.length - 1];
+    assert.equal(last.outcome, 'retry_budget_exhausted');
+    assert.equal(last.retryStopReason, 'retry_budget');
+    assert.ok(attempts >= 2 && attempts <= 10, `expected budget-capped attempts, got ${attempts}`);
+    assert.equal(last.attempts, attempts);
+    assert.equal(last.retries, attempts - 1);
+    assert.ok(last.retries < 50, `expected fewer than 50 retries, got ${last.retries}`);
+  } finally {
+    try { p.kill(); } catch {}
+  }
 });
 
 test('local /favicon.ico answers 204 and is never forwarded upstream', async () => {
@@ -717,6 +950,7 @@ test('502 Bad Gateway x3 then 200 SSE recovers cleanly without leaking HTML', as
   const p = spawn(process.execPath, [serverFile], {
     env: {
       ...process.env,
+      ABDO_PROXY_CONFIG: ISOLATED_CONFIG,
       CHATFLOWAI_PROXY_PORT: String(port),
       CHATFLOWAI_PROXY_LOG: log,
       CHATFLOWAI_EARLY_GRACE_MS: '50',
@@ -768,6 +1002,7 @@ test('modelAliases rewrites only targeted models and leaves supported models unt
   const p = spawn(process.execPath, [serverFile], {
     env: {
       ...process.env,
+      ABDO_PROXY_CONFIG: ISOLATED_CONFIG,
       CHATFLOWAI_PROXY_PORT: String(port),
       CHATFLOWAI_PROXY_LOG: log,
       CHATFLOWAI_MODES: JSON.stringify([
@@ -824,6 +1059,7 @@ test('blockedModels and allowedModels reject disallowed models locally with no f
   const p = spawn(process.execPath, [serverFile], {
     env: {
       ...process.env,
+      ABDO_PROXY_CONFIG: ISOLATED_CONFIG,
       CHATFLOWAI_PROXY_PORT: String(port),
       CHATFLOWAI_PROXY_LOG: log,
       CHATFLOWAI_MODES: JSON.stringify([
@@ -905,6 +1141,7 @@ test('global gpt-6-luna deny-list stops fixed-model fallback, prefix/case varian
   const p = spawn(process.execPath, [serverFile], {
     env: {
       ...process.env,
+      ABDO_PROXY_CONFIG: ISOLATED_CONFIG,
       CHATFLOWAI_PROXY_PORT: String(port),
       CHATFLOWAI_PROXY_LOG: log,
       CHATFLOWAI_EARLY_GRACE_MS: '80',

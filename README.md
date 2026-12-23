@@ -200,6 +200,14 @@ Copy [`config.example.json`](config.example.json) to `config.json`:
   "backoffMaxMs": 5000,
   "backoffJitter": 0.25,
   "retryAfterMaxMs": 60000,
+  "maxRetries": 5,
+  "retryBudgetMs": 30000,
+  "nonRetryableErrorCodes": [
+    "service_paused",
+    "upstream_unauthorized",
+    "invalid_api_key",
+    "insufficient_quota"
+  ],
   "logFile": "proxy.log"
 }
 ```
@@ -214,6 +222,9 @@ Copy [`config.example.json`](config.example.json) to `config.json`:
 | `allowedModels` | *(Optional whitelist, **no fallback**)* Allow **only** these requested models (e.g. `"gpt-6.3-astra"`); reject all others locally with `HTTP 400 model_not_allowed` |
 | `blockedModels` *(per-provider)* | *(Optional, **no fallback**)* Extra models rejected locally with `HTTP 400 model_blocked`, added on top of the global deny-list |
 | `modelAliases` | *(Optional)* Map specific requested models to a target model. The alias target is also checked against blocked lists before any upstream call |
+| `maxRetries` | *(Optional, default `5`, env `CHATFLOWAI_MAX_RETRIES`)* Maximum transient retries after the first attempt. When the budget is exhausted the last failure is surfaced (`outcome: "retry_budget_exhausted"`, `retryStopReason`) instead of retrying forever |
+| `retryBudgetMs` | *(Optional, default `30000`, env `CHATFLOWAI_RETRY_BUDGET_MS`; `0` disables)* Wall-clock cap on transient retries; no new retry starts if the next backoff would cross it |
+| `nonRetryableErrorCodes` | *(Optional)* Persistent error codes that are never retried even on 5xx, so an outer router can fail over immediately. Defaults to `service_paused`, `upstream_unauthorized`, `invalid_api_key`, `insufficient_quota` |
 
 **Matching rules:** model names are trimmed, compared case-insensitively, and provider prefixes such as `openai/gpt-6-luna` are stripped for matching (`canonicalModel`). Both the requested model **and** the rewritten/upstream target are checked. Blocked rules always take precedence over whitelist entries, so a model can't be both allowed and blocked on the same provider.
 

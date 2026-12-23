@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — Bounded Retry Budget & Fast Failover
+- **Finite retry budget:** added `maxRetries` (default `5`) and `retryBudgetMs` (default `30000`; `0` disables), with env overrides `CHATFLOWAI_MAX_RETRIES` / `CHATFLOWAI_RETRY_BUDGET_MS`. Enforced in the streaming, buffered, pre-commit SSE, empty-stream and network-error paths. Exhaustion records `outcome: "retry_budget_exhausted"` and `retryStopReason` (`max_retries` / `retry_budget`) and surfaces the last failure so an outer router can fail over instead of hanging.
+- **Hard failures never retried:** `nonRetryableErrorCodes` (default `service_paused`, `upstream_unauthorized`, `invalid_api_key`, `insufficient_quota`) override status-based retryability, relaying the failure on the first attempt.
+- **Streaming failure signalling:** when a streaming request exhausts its budget or hard-fails with a 5xx before any content, Abdo commits a `200` SSE `event: error` (instead of a raw 502/503) so 9Router-class routers peek the empty/error stream and fail over immediately rather than running their own multi-second status retries. Uncommitted 4xx responses and all buffered/non-streaming requests keep the real HTTP status.
+- Tests isolate every spawned proxy from the checkout's runtime `src/config.json` via `ABDO_PROXY_CONFIG`, and new integration tests cover hard failures, budget exhaustion in every path, and the wall-clock budget (suite now 30 tests).
+
 ## v1.3.0 — Installer / Updater Split & Windows Startup Settings
 - **Two standalone Windows PowerShell scripts** generated from the same zero-secret sources:
   - `install-abdo-proxy.ps1` for fresh installs and `-AddProvider`.

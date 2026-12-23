@@ -11,26 +11,34 @@
  * every upstream gets its own model name.
  *
  * When the selected upstream is overloaded (HTTP 429 gateway_queue_full, 5xx,
- * timeouts, dropped connections) it keeps retrying with jittered exponential
- * backoff. Non-retryable responses (400/401/403/404/422, e.g. quota exhausted
- * or endpoint disabled) are relayed straight back; modes never silently
- * answer for each other.
+ * timeouts, dropped connections) it retries with jittered exponential backoff
+ * within a finite budget (maxRetries and retryBudgetMs; when exhausted the last
+ * upstream failure is surfaced so an outer router can fail over). Non-retryable
+ * responses (400/401/403/404/422, or persistent hard error codes such as
+ * service_paused / upstream_unauthorized even on 5xx) are relayed straight
+ * back; modes never silently answer for each other.
  *
  * Key behaviours:
  *  - Streams (POST .../responses with "stream": true):
  *      * immediately relays a healthy upstream SSE stream (no buffering);
  *      * if upstream is busy, sends HTTP 200 SSE headers early and writes SSE
  *        comment heartbeats every few seconds so Codex stays connected while
- *        the upstream is retried (indefinitely, until the client disconnects);
+ *        the upstream is retried within the finite budget;
  *      * holds back only prelude events (response.created, *.added, etc.) so a
  *        failed/dropped attempt that produced no content yet can be retried
  *        without Codex ever seeing it;
  *      * once real content starts (first delta / done / terminal event) the
- *        stream is passed through byte-for-byte.
- *  - Non-streaming requests are retried the same way, then relayed buffered.
- *  - Non-retryable 4xx responses from the last remaining upstream are passed
- *    through untouched (or, if the 200 SSE stream was already opened, reported
- *    as an SSE error event).
+ *        stream is passed through byte-for-byte;
+ *      * if retries are exhausted or the upstream hard-fails with 5xx before
+ *        any content, the failure is surfaced as a committed 200 SSE `error`
+ *        event. Outer routers (9Router) peek the empty/error stream and fail
+ *        over immediately, whereas a raw 502/503 status would first trigger
+ *        their own 3x status retries with multi-second sleeps.
+ *  - Non-streaming requests are retried the same way, then relayed buffered
+ *    with the real HTTP status (5xx relayed or budget-exhausted errors too).
+ *  - Non-retryable 4xx responses on streaming requests are still passed through
+ *    with their real HTTP status while the SSE stream is uncommitted; after
+ *    commit (or for 5xx) they are reported as an SSE error event.
  *
  * Zero external dependencies (Node >= 20, uses built-in fetch/undici).
  */
@@ -84,6 +92,21 @@ const DEFAULTS = {
   backoffJitter: 0.25,
   // Cap on Retry-After we are willing to honour (ms).
   retryAfterMaxMs: 60000,
+  // Finite retry budget for transient failures: at most maxRetries retries
+  // after the first attempt, and no new retry once retryBudgetMs of wall-clock
+  // time would be exceeded (0 disables the time budget). Exhausting the budget
+  // surfaces the last failure instead of hanging the caller forever.
+  maxRetries: 5,
+  retryBudgetMs: 30000,
+  // Persistent error codes that must never be retried regardless of the HTTP
+  // status (e.g. 503 service_paused, 502 upstream_unauthorized). Relaying these
+  // immediately lets an outer router fail over to another provider.
+  nonRetryableErrorCodes: [
+    'service_paused',
+    'upstream_unauthorized',
+    'invalid_api_key',
+    'insufficient_quota',
+  ],
   maxBodyBytes: 64 * 1024 * 1024,
   logFile: 'proxy.log',
   retryHttpStatuses: [408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529],
@@ -223,6 +246,14 @@ function loadConfig() {
   if (env.CHATFLOWAI_BACKOFF_MAX_MS) cfg.backoffMaxMs = Number(env.CHATFLOWAI_BACKOFF_MAX_MS);
   if (env.CHATFLOWAI_HEADER_TIMEOUT_MS) cfg.headerTimeoutMs = Number(env.CHATFLOWAI_HEADER_TIMEOUT_MS);
   if (env.CHATFLOWAI_STALL_TIMEOUT_MS) cfg.precommitStallTimeoutMs = Number(env.CHATFLOWAI_STALL_TIMEOUT_MS);
+  if (env.CHATFLOWAI_MAX_RETRIES) cfg.maxRetries = Number(env.CHATFLOWAI_MAX_RETRIES);
+  if (env.CHATFLOWAI_RETRY_BUDGET_MS) cfg.retryBudgetMs = Number(env.CHATFLOWAI_RETRY_BUDGET_MS);
+  const parsedMaxRetries = Number(cfg.maxRetries);
+  cfg.maxRetries = Number.isFinite(parsedMaxRetries) ? Math.max(0, Math.floor(parsedMaxRetries)) : DEFAULTS.maxRetries;
+  const parsedRetryBudget = Number(cfg.retryBudgetMs);
+  cfg.retryBudgetMs = Number.isFinite(parsedRetryBudget) && parsedRetryBudget >= 0 ? parsedRetryBudget : DEFAULTS.retryBudgetMs;
+  cfg.nonRetryableCodeSet = new Set((Array.isArray(cfg.nonRetryableErrorCodes) ? cfg.nonRetryableErrorCodes : [])
+    .map((s) => String(s).trim().toLowerCase()).filter(Boolean));
   if (!Number.isInteger(cfg.port) || cfg.port <= 0 || cfg.port > 65535) {
     throw new Error(`invalid port: ${cfg.port}`);
   }
@@ -767,6 +798,38 @@ function isRetryableStatus(status) {
 }
 
 /**
+ * Return the matched persistent error code (if any). Hard failures override
+ * HTTP-status retryability: a 503 service_paused or 502 upstream_unauthorized
+ * will not succeed on the same upstream by retrying, so it must be surfaced
+ * for failover immediately.
+ */
+function nonRetryableCode(err, fallbackText = '') {
+  const code = String(err?.code ?? '').trim().toLowerCase();
+  const type = String(err?.type ?? '').trim().toLowerCase();
+  const direct = [code, type].find((c) => c && cfg.nonRetryableCodeSet.has(c));
+  if (direct) return direct;
+  const hay = `${code} ${type} ${String(err?.message ?? '')} ${fallbackText ?? ''}`.toLowerCase();
+  for (const c of cfg.nonRetryableCodeSet) {
+    if (c && hay.includes(c)) return c;
+  }
+  return '';
+}
+
+/**
+ * Decide whether another transient retry is allowed by the finite retry
+ * budget. `nextDelayMs` is the planned backoff before the next attempt; if
+ * waiting that long would cross retryBudgetMs, do not start the retry.
+ * Returns '' when allowed, otherwise the stop reason.
+ */
+function retryBudgetStop(stats, retriesUsed, nextDelayMs = 0) {
+  if (retriesUsed >= cfg.maxRetries) return 'max_retries';
+  if (cfg.retryBudgetMs > 0 && nowMs() - stats.t0 + Math.max(0, nextDelayMs) >= cfg.retryBudgetMs) {
+    return 'retry_budget';
+  }
+  return '';
+}
+
+/**
  * Inspect an error object / error body text and decide whether it describes a
  * transient overload condition worth retrying.
  */
@@ -776,6 +839,8 @@ function classifyError(err, fallbackText = '') {
   const msg = String(err?.message ?? fallbackText ?? '').toLowerCase();
   const hay = `${code} ${type} ${msg}`;
   if (isTurnLimitError(hay)) return { retryable: false, turnLimit: true, detail: 'session_turn_limit_exceeded' };
+  const hard = nonRetryableCode(err, fallbackText);
+  if (hard) return { retryable: false, hard: true, detail: hard };
   const hit = [...cfg.retryCodes].some((c) => hay.includes(c));
   if (hit) return { retryable: true, detail: code || type || 'transient' };
   if (/overload|rate.?limit|too many|queue.?full|temporar|try again|timed? ?out|capacity|unavailable|internal error|server error|bad gateway/.test(hay)) {
@@ -1084,6 +1149,7 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
   let terminalSeen = false;
   let terminalType = '';
   let compacted = false;
+  let transientRetries = 0;
   let bytesToClient = 0;
 
   const method = req.method || 'POST';
@@ -1146,6 +1212,29 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
     startHeartbeat();
   }
 
+  // Emit a terminal error as a committed 200 SSE error event. Outer routers
+  // (9Router) peek at the SSE stream and fail over as soon as they see an
+  // empty/error stream; returning a raw 502/503 status instead would trigger
+  // 9Router's fetch-layer status retries (3x with 3s/2s sleeps) before combo
+  // failover even starts.
+  function emitSseError(code, message, status = 0) {
+    openSseHeaders(null);
+    const payload = JSON.stringify({
+      type: 'error',
+      error: {
+        type: 'upstream_error',
+        code: code || (status ? `http_${status}` : 'upstream_error'),
+        message: message || 'upstream request failed',
+        ...(status ? { status } : {}),
+      },
+    });
+    writeClient(`event: error\ndata: ${payload}\n\n`);
+    try {
+      res.end();
+    } catch {}
+    stats.httpStatusToClient = res.statusCode || 200;
+  }
+
   // If upstream is slow to answer the very first attempt, still open the
   // client SSE stream early so Codex cannot hit a first-byte timeout.
   if (cfg.earlyHeadersGraceMs > 0) {
@@ -1162,6 +1251,21 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
       clearTimeout(graceTimer);
       graceTimer = null;
     }
+  }
+
+  // Surface the final transient failure once the retry budget is exhausted.
+  // Always emit a committed 200 SSE error event: 9Router's peek sees zero
+  // content and immediately falls through to the next combo candidate.
+  function endStreamingExhausted({ stopReason, status = 0, parsed = null, text = '', networkReason = '', code: forcedCode = '' }) {
+    stats.retryStopReason = stopReason;
+    stats.outcome = 'retry_budget_exhausted';
+    const hasHttpFailure = status >= 400;
+    const code = forcedCode || parsed?.code || parsed?.type || (hasHttpFailure ? `http_${status}` : 'retry_budget_exhausted');
+    const message = parsed?.message || networkReason || text || (status ? `upstream returned HTTP ${status}` : 'upstream request failed');
+    emitSseError(code, `${message} (retry budget exhausted: ${stopReason})`, status || 0);
+    stats.bytesToClient = bytesToClient;
+    finished = true;
+    cleanup();
   }
 
   // Make sure cleanup happens if the client goes away.
@@ -1205,10 +1309,18 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
         const msg = e?.cause?.message || e?.message || String(e);
         lastFailure = `network error ${code}`;
         stats.statuses.push(`ERR:${code}`);
+        const delay = backoffDelay(stats.retries + 1);
+        const budgetStop = retryBudgetStop(stats, transientRetries, delay);
+        if (budgetStop) {
+          logEvent({ id: stats.id, event: 'retry_exhausted', attempt, mode: up.name, model: stats.model, reason: lastFailure, detail: msg.slice(0, 160), stop: budgetStop, retries: stats.retries, elapsedMs: Math.round(nowMs() - stats.t0) });
+          endStreamingExhausted({ stopReason: budgetStop, networkReason: lastFailure });
+          return;
+        }
         logEvent({ id: stats.id, event: 'retry', attempt, mode: up.name, model: stats.model, reason: lastFailure, detail: msg.slice(0, 160), ms: Math.round(nowMs() - tAttempt) });
         enterEarlySse(lastFailure);
-        await sleep(backoffDelay(stats.retries + 1), clientAbort.signal);
+        await sleep(delay, clientAbort.signal);
         stats.retries++;
+        transientRetries++;
         continue;
       }
       clearTimeout(headerTimer);
@@ -1238,19 +1350,35 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
           }
         }
 
-        if (!turnLimit && (isRetryableStatus(status) || isRetryableErrorCode(parsed.error))) {
+        const hardCode = nonRetryableCode(parsed.error, text);
+        const retryable = !turnLimit && !hardCode && (isRetryableStatus(status) || isRetryableErrorCode(parsed.error));
+        if (retryable) {
           const retryAfter = upstreamRes.headers.get('retry-after');
           lastFailure = summarizeErrorText(status, text) + (parsed.message ? ` "${parsed.message.slice(0, 80)}"` : '');
+          const delay = backoffDelay(stats.retries + 1, retryAfter);
+          const budgetStop = retryBudgetStop(stats, transientRetries, delay);
+          if (budgetStop) {
+            logEvent({ id: stats.id, event: 'retry_exhausted', attempt, mode: up.name, model: stats.upstreamModel || stats.model, status, code, reason: parsed.message.slice(0, 120), stop: budgetStop, retries: stats.retries, elapsedMs: Math.round(nowMs() - stats.t0) });
+            endStreamingExhausted({ stopReason: budgetStop, status, parsed, text });
+            return;
+          }
           logEvent({ id: stats.id, event: 'retry', attempt, mode: up.name, model: stats.upstreamModel || stats.model, status, code, reason: parsed.message.slice(0, 120), ms: Math.round(nowMs() - tAttempt) });
           enterEarlySse(lastFailure);
-          const delay = backoffDelay(stats.retries + 1, retryAfter);
           await sleep(delay, clientAbort.signal);
           stats.retries++;
+          transientRetries++;
           continue;
         }
+        if (hardCode) {
+          logEvent({ id: stats.id, event: 'hard_failure_relayed', attempt, mode: up.name, model: stats.upstreamModel || stats.model, status, code: hardCode, reason: parsed.message.slice(0, 120), ms: Math.round(nowMs() - tAttempt) });
+        }
 
-        // Non-retryable (e.g. 400/401/403/404/422) for this mode: relay it.
-        if (!clientHeadSent && !res.headersSent) {
+        // Non-retryable (e.g. 400/401/403/404/422 or persistent hard 5xx).
+        // 4xx statuses are relayed verbatim while no stream is committed so
+        // the caller/router can see the real client error; 5xx failures and
+        // anything after commit become an SSE error event inside a 200 stream
+        // so 9Router fails over immediately instead of status-retrying 502/503.
+        if (!clientHeadSent && !res.headersSent && status < 500) {
           const outHeaders = { 'Content-Type': upstreamRes.headers.get('content-type') || 'application/json' };
           if (upstreamRes.headers.get('retry-after')) outHeaders['retry-after'] = upstreamRes.headers.get('retry-after');
           try {
@@ -1259,25 +1387,11 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
           } catch {
             /* ignore */
           }
+          stats.httpStatusToClient = status;
         } else {
-          // Already committed to a 200 SSE stream; surface the upstream error
-          // as a Responses-API style SSE error event.
-          const payload = JSON.stringify({
-            type: 'error',
-            error: {
-              type: 'upstream_error',
-              code: code || `http_${status}`,
-              message: parsed.message || `upstream returned HTTP ${status}`,
-              status,
-            },
-          });
-          writeClient(`event: error\ndata: ${payload}\n\n`);
-          try {
-            res.end();
-          } catch {}
+          emitSseError(code || `http_${status}`, parsed.message || `upstream returned HTTP ${status}`, status);
         }
         stats.outcome = status >= 400 ? 'upstream_error_relayed' : 'unexpected_status';
-        stats.httpStatusToClient = status;
         finished = true;
         cleanup();
         return;
@@ -1402,12 +1516,13 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
                   compacted = true;
                   stats.compaction = 'turn-limit';
                   logEvent({ id: stats.id, event: 'compaction', reason: 'turn-limit', mode: up.name });
-                  retryThisAttempt = { reason: 'sse turn limit; compacted history', status: 200, code: info.detail };
+                  retryThisAttempt = { reason: 'sse turn limit; compacted history', status: 200, code: info.detail, compact: true };
                   break;
                 }
               }
               if (info?.retryable) {
-                retryThisAttempt = { reason: `sse ${ev.type} ${info.detail}`, status: 200, code: info.detail };
+                const message = info.error?.message || ev.json?.message || '';
+                retryThisAttempt = { reason: `sse ${ev.type} ${info.detail}`, status: 200, code: info.detail, message: String(message).slice(0, 300) };
                 break;
               }
             }
@@ -1429,7 +1544,7 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
             retryThisAttempt = null;
           } else {
             const code = e?.cause?.code || e?.code || e?.name || 'stream_error';
-            retryThisAttempt = { reason: `stream error pre-commit ${code}`, detail: String(e?.message || e).slice(0, 160) };
+            retryThisAttempt = { reason: `stream error pre-commit ${code}`, status, code: `stream_${code}`, detail: String(e?.message || e).slice(0, 160) };
           }
         } else {
           // Committed stream broke mid-way: cannot retry without duplicating
@@ -1454,10 +1569,27 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
         // or stalled/failed, nothing was shown to Codex: retry cleanly.
         lastFailure = retryThisAttempt.reason;
         stats.statuses.push(`${status}:${retryThisAttempt.code || 'retry'}`);
-        logEvent({ id: stats.id, event: 'retry', attempt, mode: up.name, model: stats.upstreamModel || stats.model, status, reason: lastFailure, detail: retryThisAttempt.detail, ms: Math.round(nowMs() - tAttempt) });
+        const retryDelay = backoffDelay(stats.retries + 1, retryThisAttempt.retryAfter);
+        if (!retryThisAttempt.compact) {
+          const budgetStop = retryBudgetStop(stats, transientRetries, retryDelay);
+          if (budgetStop) {
+            logEvent({ id: stats.id, event: 'retry_exhausted', attempt, mode: up.name, model: stats.upstreamModel || stats.model, status: retryThisAttempt.status, code: retryThisAttempt.code, reason: lastFailure.slice(0, 120), detail: retryThisAttempt.detail, stop: budgetStop, retries: stats.retries, elapsedMs: Math.round(nowMs() - stats.t0) });
+            endStreamingExhausted({
+              stopReason: budgetStop,
+              code: retryThisAttempt.code || '',
+              parsed: retryThisAttempt.code || retryThisAttempt.message
+                ? { code: retryThisAttempt.code || '', message: retryThisAttempt.message || '' }
+                : null,
+              networkReason: lastFailure,
+            });
+            return;
+          }
+        }
+        logEvent({ id: stats.id, event: 'retry', attempt, mode: up.name, model: stats.upstreamModel || stats.model, status: retryThisAttempt.status, reason: lastFailure, detail: retryThisAttempt.detail, ms: Math.round(nowMs() - tAttempt) });
         enterEarlySse(lastFailure);
-        await sleep(backoffDelay(stats.retries + 1), clientAbort.signal);
+        await sleep(retryDelay, clientAbort.signal);
         stats.retries++;
+        if (!retryThisAttempt.compact) transientRetries++;
         continue;
       }
 
@@ -1472,10 +1604,18 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
         if (clientGone()) break;
         lastFailure = 'premature EOF before any content';
         stats.statuses.push(`${status}:empty_stream`);
+        const delay = backoffDelay(stats.retries + 1);
+        const budgetStop = retryBudgetStop(stats, transientRetries, delay);
+        if (budgetStop) {
+          logEvent({ id: stats.id, event: 'retry_exhausted', attempt, mode: up.name, model: stats.upstreamModel || stats.model, status, code: 'empty_stream', reason: lastFailure, stop: budgetStop, retries: stats.retries, elapsedMs: Math.round(nowMs() - stats.t0) });
+          endStreamingExhausted({ stopReason: budgetStop, code: 'empty_stream', networkReason: lastFailure });
+          return;
+        }
         logEvent({ id: stats.id, event: 'retry', attempt, mode: up.name, model: stats.upstreamModel || stats.model, status, reason: lastFailure, ms: Math.round(nowMs() - tAttempt) });
         enterEarlySse(lastFailure);
-        await sleep(backoffDelay(stats.retries + 1), clientAbort.signal);
+        await sleep(delay, clientAbort.signal);
         stats.retries++;
+        transientRetries++;
         continue;
       }
 
@@ -1525,6 +1665,41 @@ async function relayBuffered(ctx, req, res, bodyBuf) {
   const upstreamHeaders = buildUpstreamHeaders(req, bodyBuf.length, up);
   let lastErrorText = '';
   let compacted = false;
+  let transientRetries = 0;
+
+  function sendBufferedExhausted({ stopReason, status = 0, text = '', parsed = null, contentType = '', retryAfter = '', networkReason = '' }) {
+    stats.retryStopReason = stopReason;
+    stats.outcome = 'retry_budget_exhausted';
+    if (status >= 400) {
+      const outHeaders = {
+        'Content-Type': contentType || 'application/json',
+        'X-ChatFlowAI-Proxy': 'chatflowai-retry-proxy',
+      };
+      if (retryAfter) outHeaders['retry-after'] = retryAfter;
+      const payload = text || JSON.stringify({ error: { type: 'upstream_error', code: parsed?.code || `http_${status}`, message: parsed?.message || `upstream returned HTTP ${status}` } });
+      try {
+        res.writeHead(status, outHeaders);
+        res.end(payload);
+      } catch {}
+      stats.httpStatusToClient = status;
+      stats.bytesToClient = Buffer.byteLength(payload);
+      return;
+    }
+    const message = networkReason || parsed?.message || text || 'upstream request failed';
+    const payload = JSON.stringify({
+      error: {
+        type: 'upstream_error',
+        code: parsed?.code || parsed?.type || 'retry_budget_exhausted',
+        message: `${message} (retry budget exhausted: ${stopReason})`,
+      },
+    });
+    try {
+      res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8', 'X-ChatFlowAI-Proxy': 'chatflowai-retry-proxy' });
+      res.end(payload);
+    } catch {}
+    stats.httpStatusToClient = 502;
+    stats.bytesToClient = Buffer.byteLength(payload);
+  }
 
   try {
     while (!clientAbort.signal.aborted) {
@@ -1553,9 +1728,17 @@ async function relayBuffered(ctx, req, res, bodyBuf) {
         const code = e?.cause?.code || e?.code || e?.name || 'fetch_error';
         lastErrorText = `network error ${code}`;
         stats.statuses.push(`ERR:${code}`);
+        const delay = backoffDelay(stats.retries + 1);
+        const budgetStop = retryBudgetStop(stats, transientRetries, delay);
+        if (budgetStop) {
+          logEvent({ id: stats.id, event: 'retry_exhausted', attempt, mode: up.name, model: stats.upstreamModel || stats.model, reason: lastErrorText, stop: budgetStop, retries: stats.retries, elapsedMs: Math.round(nowMs() - stats.t0) });
+          sendBufferedExhausted({ stopReason: budgetStop, networkReason: lastErrorText });
+          return;
+        }
         logEvent({ id: stats.id, event: 'retry', attempt, mode: up.name, model: stats.upstreamModel || stats.model, reason: lastErrorText, ms: Math.round(nowMs() - tAttempt) });
-        await sleep(backoffDelay(stats.retries + 1), clientAbort.signal);
+        await sleep(delay, clientAbort.signal);
         stats.retries++;
+        transientRetries++;
         continue;
       }
       clearTimeout(headerTimer);
@@ -1571,9 +1754,17 @@ async function relayBuffered(ctx, req, res, bodyBuf) {
           if (clientAbort.signal.aborted) break;
           lastErrorText = `body read error ${e?.code || e?.name || 'error'}`;
           stats.statuses.push('ERR:body_read');
+          const delay = backoffDelay(stats.retries + 1);
+          const budgetStop = retryBudgetStop(stats, transientRetries, delay);
+          if (budgetStop) {
+            logEvent({ id: stats.id, event: 'retry_exhausted', attempt, mode: up.name, model: stats.upstreamModel || stats.model, reason: lastErrorText, stop: budgetStop, retries: stats.retries, elapsedMs: Math.round(nowMs() - stats.t0) });
+            sendBufferedExhausted({ stopReason: budgetStop, networkReason: lastErrorText });
+            return;
+          }
           logEvent({ id: stats.id, event: 'retry', attempt, mode: up.name, model: stats.upstreamModel || stats.model, reason: lastErrorText, ms: Math.round(nowMs() - tAttempt) });
-          await sleep(backoffDelay(stats.retries + 1), clientAbort.signal);
+          await sleep(delay, clientAbort.signal);
           stats.retries++;
+          transientRetries++;
           continue;
         }
         unlink();
@@ -1612,21 +1803,45 @@ async function relayBuffered(ctx, req, res, bodyBuf) {
           continue;
         }
       }
-      if (!turnLimit && (isRetryableStatus(upstreamRes.status) || isRetryableErrorCode(parsed.error))) {
+      const contentType = upstreamRes.headers.get('content-type') || '';
+      const retryAfter = upstreamRes.headers.get('retry-after');
+      const hardCode = nonRetryableCode(parsed.error, text);
+      const retryable = !turnLimit && !hardCode && (isRetryableStatus(upstreamRes.status) || isRetryableErrorCode(parsed.error));
+      if (retryable) {
         lastErrorText = summarizeErrorText(upstreamRes.status, text);
         stats.statuses.push(lastErrorText);
+        const delay = backoffDelay(stats.retries + 1, retryAfter);
+        const budgetStop = retryBudgetStop(stats, transientRetries, delay);
+        if (budgetStop) {
+          logEvent({ id: stats.id, event: 'retry_exhausted', attempt, mode: up.name, model: stats.upstreamModel || stats.model, status: upstreamRes.status, code: parsed.code, reason: parsed.message.slice(0, 120), stop: budgetStop, retries: stats.retries, elapsedMs: Math.round(nowMs() - stats.t0) });
+          sendBufferedExhausted({
+            stopReason: budgetStop,
+            status: upstreamRes.status,
+            text,
+            parsed,
+            contentType,
+            retryAfter: retryAfter || '',
+          });
+          return;
+        }
         logEvent({ id: stats.id, event: 'retry', attempt, mode: up.name, model: stats.upstreamModel || stats.model, status: upstreamRes.status, reason: lastErrorText, ms: Math.round(nowMs() - tAttempt) });
-        await sleep(backoffDelay(stats.retries + 1, upstreamRes.headers.get('retry-after')), clientAbort.signal);
+        await sleep(delay, clientAbort.signal);
         stats.retries++;
+        transientRetries++;
         continue;
+      }
+      if (hardCode) {
+        logEvent({ id: stats.id, event: 'hard_failure_relayed', attempt, mode: up.name, model: stats.upstreamModel || stats.model, status: upstreamRes.status, code: hardCode, reason: parsed.message.slice(0, 120), ms: Math.round(nowMs() - tAttempt) });
       }
 
       // Non-retryable error for the selected mode: relay untouched.
+      const outHeaders = {
+        'Content-Type': contentType || 'application/json',
+        'X-ChatFlowAI-Proxy': 'chatflowai-retry-proxy',
+      };
+      if (retryAfter) outHeaders['retry-after'] = retryAfter;
       try {
-        res.writeHead(upstreamRes.status, {
-          'Content-Type': upstreamRes.headers.get('content-type') || 'application/json',
-          'X-ChatFlowAI-Proxy': 'chatflowai-retry-proxy',
-        });
+        res.writeHead(upstreamRes.status, outHeaders);
         res.end(text);
       } catch {}
       stats.outcome = 'upstream_error_relayed';
@@ -1669,6 +1884,7 @@ function compactSummary(stats) {
     outcome: stats.outcome || 'unknown',
     attempts: stats.attempts,
     retries: stats.retries,
+    retryStopReason: stats.retryStopReason,
     compaction: stats.compaction,
     statuses: stats.statuses,
     httpStatusToClient: stats.httpStatusToClient,

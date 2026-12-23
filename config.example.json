@@ -47,5 +47,13 @@
   "backoffMaxMs": 5000,
   "backoffJitter": 0.25,
   "retryAfterMaxMs": 60000,
+  "maxRetries": 5,
+  "retryBudgetMs": 30000,
+  "nonRetryableErrorCodes": [
+    "service_paused",
+    "upstream_unauthorized",
+    "invalid_api_key",
+    "insufficient_quota"
+  ],
   "logFile": "proxy.log"
 }
