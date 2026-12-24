@@ -1,9 +1,10 @@
 # Abdo Proxy — Senior QA Report (Full Live + Unit Regression)
 
 **Date:** 2026-12-24
-**Scope:** Abdo proxy on `127.0.0.1:8789` (PID `10748`, commit `805e4a3`), dashboard on `127.0.0.1:8788` (PID `5220`), 9Router on `127.0.0.1:20128` (PID `11244`). Retry relay retired (0 listeners on `20129`).
+**Scope:** Abdo proxy on `127.0.0.1:8789` (PID `9764`, commit `9f7afb6`), dashboard on `127.0.0.1:8788` (PID `3532`), 9Router on `127.0.0.1:20128` (PID `764`/worker `3304`). Retry relay retired (0 listeners on `20129`).
 **Default mode:** `omniai` (upstream `https://sub.omniai.cc/v1`)
 **Config:** `maxRetries=2`, `retryBudgetMs=8000`, `rateLimitPatientMs=180000` (default, not in config), `nonRetryableErrorCodes=[service_paused, upstream_unauthorized, invalid_api_key, insufficient_quota]`, compaction `enabled/max120/min40/llmSummary=true`.
+**Modes:** 11 — `default, openminds.one, 12zx.net, xpiki, omniai, xingchiapi-gpt, keyruo, a6api666.top` + **new:** `chatflowsai.com` (with `modelAliases: gpt-6.1-sol = gpt-6.3-astra`), `inferway.ai`, `sharellm`.
 
 ---
 
@@ -146,7 +147,29 @@
 |-------|--------|
 | `gpt-6.1-sol` via 9Router (`127.0.0.1:20128`) → Abdo → omniai | ✅ HTTP 200, output `PONG`, model `gpt-6.3-astra` |
 | Live `proxy.log` post-deploy | ✅ Clean `outcome:"ok"` entries, no `retry_exhausted` on streaming 429 |
-| Ports | ✅ 8789→10748 (Abdo), 8788→5220 (dashboard), 20128→11244 (9Router), 0 on 20129 |
+| Ports | ✅ 8789→9764 (Abdo), 8788→3532 (dashboard), 20128→764/3304 (9Router), 0 on 20129 |
+
+---
+
+## 9A. 9Router GPT-6 Provider Integration (2026-12-24, follow-up)
+
+**Goal:** wire the GPT-6 providers that were present in 9Router but not configured in Abdo, so their traffic flows through the proxy (retry/blocked-model/compaction protections).
+
+**Added to Abdo config (3 modes, credentials resolved from 9Router's own provider connections, never printed):**
+
+| Mode | Upstream | 9Router combo leg | Verification |
+|------|----------|-------------------|--------------|
+| `chatflowsai.com` | `https://ai.chatflowsai.com/v1` | `gpt-6.1-sol` | ✅ 200 PONG via `/m/chatflowsai.com/v1/responses` (both `gpt-6.3-astra` direct and `gpt-6.1-sol` via alias) |
+| `inferway.ai` | `https://api.inferway.ai/v1` | `gpt-6.1-terra` (`inferway.ai/openai/...` subpath passes through `/m/inferway.ai/v1`) | ✅ 200 PONG via `/m/inferway.ai/v1/chat/completions` |
+| `sharellm` | `https://sharellm.net/v1` | `gpt-6.1-terra` | ✅ 200 PONG via `/m/sharellm/v1/chat/completions` (~42s slow provider; keep client timeouts ≥60s) |
+
+**Mode alias added:** `chatflowsai.com` → `modelAliases: { "gpt-6.1-sol": "gpt-6.3-astra" }`. The provider's key only serves `gpt-6.3-astra` (its `/v1/models` lists exactly one model), so the combo's `chatflowsai.com/gpt-6.1-sol` leg previously 404'd and was dead weight; the alias makes it a live, protected leg (same pattern as the omniai leg's `omniai/gpt-6.3-astra` mapping).
+
+**9Router nodes re-pointed** (`providerNodes.data.baseUrl` → `http://127.0.0.1:8789/m/<mode>/v1`) for all three, with backup of `data.sqlite` (+wal/+shm) taken before mutation; 9Router restarted cleanly. Post-change, 9Router-originated traffic confirmed reaching Abdo on the `/m/omniai`, `/m/xingchiapi-gpt`, `/m/a6api666.top`, `/m/keyruo`, `/m/xpiki` legs.
+
+**Excluded (deliberate):** `apinex` — its 9Router node is `anthropic-compatible` (Anthropic Messages API), which Abdo cannot speak; routing it through the proxy would break it. `cx`/`ddt` have no `providerNodes` row (dead combo entries, cleanup candidates). The `gpt-6-luna`-only providers (coarena.ai, freeapi.site, ekoaham.com, vyceai) are moot — `gpt-6-luna` is globally blocked in Abdo.
+
+**Incident during cutover (resolved):** after the 9Router restart, `gpt-6.1-sol` via 9Router returned 503 with `ECONNREFUSED 127.0.0.1:8789`. Root cause: the Abdo and dashboard processes had died together (no crash marker in `proxy.log`; last entry a normal `ok`), so every Abdo-routed leg failed; only direct-external legs worked. Both processes were restarted (PIDs `9764`/`3532`) and the full chain re-verified. Not a config or code defect.
 
 ---
 
@@ -154,5 +177,6 @@
 
 - **PASS** — model routing, blocked/whitelist enforcement, retry + budget, hard-fail fast-path, compaction (27 unit tests), LLM summary logic, secret hygiene, local routes, and the 9Router→Codex end-to-end chain.
 - **RESOLVED** — FINDING-1: `patientBudgetStop` now applied to `relayBuffered` (non-streaming) path; hoisted to module level; unit test added.
+- **DONE** — 9Router GPT-6 provider gap closed: `chatflowsai.com`, `inferway.ai`, `sharellm` added as Abdo modes with credentials from 9Router; nodes re-pointed through the proxy; `chatflowsai.com` leg revived via `gpt-6.1-sol → gpt-6.3-astra` alias. `apinex` excluded (anthropic-protocol incompatibility).
 - **INFO (no-fix)** — Mid-stream `upstream_failed_event` from omniai: inherent to streaming, Codex recovers via `stream_max_retries`.
 - **EXTERNAL** — Upstream provider availability: only `omniai` healthy at test time (`xingchiapi-gpt`/`keyruo` 503, `xpiki` 502, `a6api666.top` 401, `openminds.one` paused).
