@@ -1,10 +1,11 @@
 # Abdo Proxy — Senior QA Report (Full Live + Unit Regression)
 
 **Date:** 2026-12-24
-**Scope:** Abdo proxy on `127.0.0.1:8789` (PID `9764`, commit `9f7afb6`), dashboard on `127.0.0.1:8788` (PID `3532`), 9Router on `127.0.0.1:20128` (PID `764`/worker `3304`). Retry relay retired (0 listeners on `20129`).
+**Scope:** Abdo proxy on `127.0.0.1:8789` (PID `9852`, commit pending — provider disable/enable feature), dashboard on `127.0.0.1:8788` (PID `5540`), 9Router on `127.0.0.1:20128` (PID `764`/worker `3304`). Retry relay retired (0 listeners on `20129`).
 **Default mode:** `omniai` (upstream `https://sub.omniai.cc/v1`)
 **Config:** `maxRetries=2`, `retryBudgetMs=8000`, `rateLimitPatientMs=180000` (default, not in config), `nonRetryableErrorCodes=[service_paused, upstream_unauthorized, invalid_api_key, insufficient_quota]`, compaction `enabled/max120/min40/llmSummary=true`.
 **Modes:** 11 — `default, openminds.one, 12zx.net, xpiki, omniai, xingchiapi-gpt, keyruo, a6api666.top` + **new:** `chatflowsai.com` (with `modelAliases: gpt-6.1-sol = gpt-6.3-astra`), `inferway.ai`, `sharellm`.
+**Feature (new):** per-provider disable/enable — see §9B.
 
 ---
 
@@ -12,11 +13,11 @@
 
 | Suite | Tests | Pass | Fail |
 |-------|------:|-----:|-----:|
-| `tests/proxy.test.mjs` (unit) | 32 | 32 | 0 |
+| `tests/proxy.test.mjs` (unit) | 33 | 33 | 0 |
 | `tests/compaction.test.mjs` (unit) | 27 | 27 | 0 |
 | `tests/leak-guard.test.mjs` (unit) | 2 | 2 | 0 |
-| **Live scenarios** (this report) | 17 | 17 | 0 |
-| **Total** | **78** | **78** | **0** |
+| **Live scenarios** (this report) | 22 | 22 | 0 |
+| **Total** | **84** | **84** | **0** |
 
 **Verdict: PASS** — all positive and negative scenarios pass. One low-severity gap found (§5.1).
 
@@ -173,10 +174,36 @@
 
 ---
 
+## 9B. Provider Disable/Enable (2026-12-24)
+
+**Goal:** allow the user to disable any provider so it is used **nowhere** in the proxy until re-enabled — as a first-class alternative to deleting it (which loses the API key and 9Router node wiring).
+
+**Data model:** `enabled: false` per mode in `config.json` (and in `CHATFLOWAI_MODES` env entries). Absent = enabled, so all existing configs keep working unchanged. Only explicit `false` disables. Disabled providers keep their key, whitelist, aliases, stats and 9Router `/m/<mode>/v1` wiring; re-enable restores them verbatim.
+
+**Enforcement points (all verified):**
+
+| Site | Behavior |
+|------|----------|
+| `POST /__chatflowai/providers {name, enabled}` | toggles + persists (bare payload keeps all other fields) |
+| `/m/<disabled>/v1/*` requests | **403 `provider_disabled`** (lists enabled modes) — 9Router treats it as a hard 4xx and fails the leg over immediately |
+| Default selection (`defaultMode`) | a disabled default is skipped for the first enabled provider |
+| Disabling the **active** provider | default moves to the next enabled provider (same rule as delete), `mode_switch` logged with `by: provider-disable` |
+| `POST /__chatflowai/mode {disabled}` and `{setActive:true}` on a disabled provider | **400** with an "enable it first" message |
+| `DELETE` provider fallback | promotes the first **enabled** remaining provider |
+| Boot (`loadConfig`) | a saved disabled default is skipped, so a restart never revives a disabled provider |
+| All providers disabled | `/v1/*` → **503 `all_providers_disabled`** (admin APIs stay alive so the operator can recover) |
+
+**Dashboard:** provider cards show a `disabled` badge with **Enable/Disable** buttons (disable asks for confirmation; in-flight requests are not affected), the editor modal has a "Provider enabled" checkbox, and "Set active" is hidden for disabled providers.
+
+**Verification:** new unit test `provider disable/enable: disabled provider is used nowhere until re-enabled, disable-active promotes a fallback, all-disabled returns 503` (33rd proxy test) + live scenarios L18/L19/L19b/L19c/L19d against the running proxy (disabled leg received zero upstream hits; config round-trip verified — `enabled:false` written only while disabled, key dropped on re-enable). 84/84 total pass. During the live run, omniai (and chatflowsai/keyruo, shared backend pool) suffered a ~10-minute 503 outage, confirmed by direct upstream probe bypassing the proxy — external, recovered, unrelated to this change; inferway.ai and sharellm stayed healthy throughout.
+
+---
+
 ## 10. Sign-off
 
-- **PASS** — model routing, blocked/whitelist enforcement, retry + budget, hard-fail fast-path, compaction (27 unit tests), LLM summary logic, secret hygiene, local routes, and the 9Router→Codex end-to-end chain.
+- **PASS** — model routing, blocked/whitelist enforcement, retry + budget, hard-fail fast-path, compaction (27 unit tests), LLM summary logic, secret hygiene, local routes, the 9Router→Codex end-to-end chain, and provider disable/enable (§9B).
 - **RESOLVED** — FINDING-1: `patientBudgetStop` now applied to `relayBuffered` (non-streaming) path; hoisted to module level; unit test added.
 - **DONE** — 9Router GPT-6 provider gap closed: `chatflowsai.com`, `inferway.ai`, `sharellm` added as Abdo modes with credentials from 9Router; nodes re-pointed through the proxy; `chatflowsai.com` leg revived via `gpt-6.1-sol → gpt-6.3-astra` alias. `apinex` excluded (anthropic-protocol incompatibility).
+- **DONE** — Provider disable/enable shipped: `enabled: false` honored at load, routing, default selection, mode switch, provider CRUD and the dashboard; disabled providers receive no traffic anywhere; verified by 1 unit test, 5 live scenarios and a live toggle cycle on the `xpiki` leg (config net-unchanged afterwards).
 - **INFO (no-fix)** — Mid-stream `upstream_failed_event` from omniai: inherent to streaming, Codex recovers via `stream_max_retries`.
 - **EXTERNAL** — Upstream provider availability: only `omniai` healthy at test time (`xingchiapi-gpt`/`keyruo` 503, `xpiki` 502, `a6api666.top` 401, `openminds.one` paused).

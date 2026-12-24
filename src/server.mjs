@@ -219,6 +219,9 @@ function toUpstreamEntry(raw, fallbackName) {
   if (blocked.length) out.blockedModels = blocked;
   const allowed = normalizeModelList(raw.allowedModels);
   if (allowed.length) out.allowedModels = allowed;
+  // Optional provider-level kill switch: a disabled provider stays in config
+  // (key, whitelist and stats intact) but is used nowhere until re-enabled.
+  if (raw.enabled === false) out.enabled = false;
   return out;
 }
 
@@ -298,9 +301,13 @@ function loadConfig() {
   }
   cfg.upstreams = list;
   const wanted = String(env.CHATFLOWAI_DEFAULT_MODE || env.CHATFLOWAI_ACTIVE_UPSTREAM || cfg.defaultMode || cfg.activeUpstream || '').trim();
-  const firstActive = names.has(wanted) ? wanted : list[0].name;
-  if (wanted && !names.has(wanted)) {
+  const wantedEntry = names.has(wanted) ? list.find((u) => u.name === wanted) : null;
+  const firstEntry = isEnabled(wantedEntry) ? wantedEntry : (list.find(isEnabled) || list[0]);
+  const firstActive = firstEntry.name;
+  if (wanted && !wantedEntry) {
     console.error(`chatflowai-proxy: default mode "${wanted}" not found; using "${firstActive}"`);
+  } else if (wanted && !isEnabled(wantedEntry)) {
+    console.error(`chatflowai-proxy: default mode "${wanted}" is disabled; using "${firstActive}"`);
   }
   cfg.activeUpstream = firstActive;
   cfg.upstream = list.find((u) => u.name === firstActive).baseUrl;
@@ -318,6 +325,11 @@ let defaultModeName = cfg.activeUpstream;
 
 function getMode(name) {
   return cfg.upstreams.find((u) => u.name === name) || null;
+}
+
+// A provider is disabled only by an explicit `enabled: false`; absent = enabled.
+function isEnabled(mode) {
+  return !!mode && mode.enabled !== false;
 }
 
 // ---------------------------------------------------------------------------
@@ -518,8 +530,13 @@ function isAllowedRequestHost(req) {
   return !!host && (host === bound || host === '127.0.0.1' || host === 'localhost' || host === '::1');
 }
 
+// Default mode for new /v1/* requests. A disabled default is skipped in favour
+// of the first enabled provider; null means every provider is disabled and
+// /v1/* requests are answered with 503 until one is re-enabled.
 function defaultMode() {
-  return getMode(defaultModeName) || cfg.upstreams[0];
+  const named = getMode(defaultModeName);
+  if (isEnabled(named)) return named;
+  return cfg.upstreams.find(isEnabled) || null;
 }
 
 // Effective deny-list for a provider = global deny-list + provider's own list.
@@ -596,13 +613,14 @@ function publicModeInfo() {
     originator: u.originator || cfg.originator,
     version: u.version || cfg.version,
     hasToken: !!u.bearerToken,
-    active: u.name === active.name,
+    enabled: isEnabled(u),
+    active: !!active && u.name === active.name,
   }));
   return {
-    mode: active.name,
-    model: active.model || null,
-    activeUpstream: active.name,
-    upstream: active.baseUrl,
+    mode: active ? active.name : null,
+    model: active ? (active.model || null) : null,
+    activeUpstream: active ? active.name : null,
+    upstream: active ? active.baseUrl : null,
     globalBlockedModels: [...(cfg.globalBlockedModels || [])],
     compaction: Object.fromEntries(Object.keys(DEFAULTS.compaction).map(key => [key, cfg.compaction[key]])),
     modes,
@@ -629,6 +647,7 @@ function modeToDisk(u) {
   if (u.modelAliases && Object.keys(u.modelAliases).length) out.modelAliases = { ...u.modelAliases };
   if (u.blockedModels?.length) out.blockedModels = [...u.blockedModels];
   if (u.allowedModels?.length) out.allowedModels = [...u.allowedModels];
+  if (u.enabled === false) out.enabled = false;
   return out;
 }
 
@@ -673,6 +692,10 @@ function buildModeFromApi(raw, existing) {
 
   const allowed = normalizeModelList(has('allowedModels') ? raw.allowedModels : existing?.allowedModels);
   if (allowed.length) next.allowedModels = allowed;
+
+  // Provider-level kill switch: explicit body value wins, then existing state,
+  // then enabled by default (absent = enabled, same as config.json).
+  next.enabled = has('enabled') ? raw.enabled !== false : (existing ? isEnabled(existing) : true);
 
   const effectiveBlocked = normalizeModelList([...(cfg.globalBlockedModels || []), ...(next.blockedModels || [])]);
   for (const m of next.allowedModels || []) {
@@ -2145,6 +2168,10 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 400, { ok: false, error: 'unknown mode', modes: cfg.upstreams.map((u) => u.name) });
       return;
     }
+    if (!isEnabled(target)) {
+      sendJson(res, 400, { ok: false, error: `provider "${name}" is disabled; enable it before switching`, modes: cfg.upstreams.filter(isEnabled).map((u) => u.name) });
+      return;
+    }
     const from = defaultModeName;
     const prevDefault = defaultModeName;
     const prevUpstream = cfg.upstream;
@@ -2206,13 +2233,23 @@ const server = http.createServer(async (req, res) => {
         }
         throw e;
       }
+      if (parsed?.setActive === true && next.enabled === false) {
+        sendJson(res, 400, { ok: false, error: `provider "${next.name}" is disabled; enable it before setting it active` });
+        return;
+      }
       const prevUpstreams = cfg.upstreams;
       const prevDefault = defaultModeName;
       const prevUpstream = cfg.upstream;
       const idx = prevUpstreams.findIndex((u) => u.name === next.name);
       cfg.upstreams = idx >= 0 ? prevUpstreams.map((u, i) => (i === idx ? next : u)) : [...prevUpstreams, next];
-      const makeActive = parsed?.setActive === true || !getMode(defaultModeName);
-      if (makeActive) {
+      if (next.name === defaultModeName && !isEnabled(next)) {
+        // Disabling the active provider: hand new /v1 traffic to the next
+        // enabled provider (same rule as delete). None left -> defaultMode()
+        // returns null and /v1 answers 503 until a provider is re-enabled.
+        const fallback = cfg.upstreams.find((u) => u.name !== next.name && isEnabled(u));
+        defaultModeName = (fallback || next).name;
+        cfg.upstream = (fallback || next).baseUrl;
+      } else if (next.enabled !== false && (parsed?.setActive === true || !isEnabled(getMode(defaultModeName)))) {
         defaultModeName = next.name;
         cfg.upstream = next.baseUrl;
       } else if (next.name === defaultModeName) {
@@ -2228,10 +2265,11 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 500, { ok: false, error: 'could not persist provider config: ' + String(e?.message || e) });
         return;
       }
-      if (makeActive && prevDefault !== next.name) {
-        logEvent({ event: 'mode_switch', from: prevDefault, to: next.name, by: 'provider-api' });
+      if (prevDefault !== defaultModeName) {
+        const by = next.name === prevDefault && next.enabled === false ? 'provider-disable' : 'provider-api';
+        logEvent({ event: 'mode_switch', from: prevDefault, to: defaultModeName, by });
       }
-      logEvent({ event: existing ? 'provider_updated' : 'provider_added', name: next.name, active: defaultModeName === next.name });
+      logEvent({ event: existing ? 'provider_updated' : 'provider_added', name: next.name, active: defaultModeName === next.name, enabled: next.enabled !== false });
       const info = publicModeInfo();
       sendJson(res, 200, { ok: true, created: !existing, provider: info.modes.find((m) => m.name === next.name) || null, ...info });
       return;
@@ -2257,8 +2295,9 @@ const server = http.createServer(async (req, res) => {
       const prevUpstream = cfg.upstream;
       cfg.upstreams = prevUpstreams.filter((u) => u.name !== providerName);
       if (defaultModeName === providerName) {
-        defaultModeName = cfg.upstreams[0].name;
-        cfg.upstream = cfg.upstreams[0].baseUrl;
+        const fallback = cfg.upstreams.find(isEnabled) || cfg.upstreams[0];
+        defaultModeName = fallback.name;
+        cfg.upstream = fallback.baseUrl;
       }
       try {
         persistRuntimeConfig();
@@ -2312,9 +2351,32 @@ const server = http.createServer(async (req, res) => {
       });
       return;
     }
+    if (!isEnabled(found)) {
+      sendJson(res, 403, {
+        error: {
+          message: `proxy mode "${modeName}" is disabled`,
+          type: 'provider_disabled',
+          available: cfg.upstreams.filter(isEnabled).map((u) => u.name),
+        },
+      });
+      return;
+    }
     requestMode = found;
     routeUrl = modeMatch[2] + (modeMatch[3] || '');
     req.url = routeUrl;
+  }
+
+  // Every provider disabled (config-level state): refuse rather than silently
+  // routing to a disabled provider. The dashboard stays usable to re-enable one.
+  if (!requestMode) {
+    sendJson(res, 503, {
+      error: {
+        message: 'all proxy providers are disabled',
+        type: 'all_providers_disabled',
+        providers: cfg.upstreams.map((u) => ({ name: u.name, enabled: isEnabled(u) })),
+      },
+    });
+    return;
   }
 
   const stats = {

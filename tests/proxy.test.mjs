@@ -1564,6 +1564,177 @@ test('dashboard provider API adds providers, keeps keys private, edits whitelist
   }
 });
 
+test('provider disable/enable: disabled provider is used nowhere until re-enabled, disable-active promotes a fallback, all-disabled returns 503', async () => {
+  const a = await startAuxMock((req, res) => writeFullOk(res, 'ok-alpha'));
+  const b = await startAuxMock((req, res) => writeFullOk(res, 'ok-beta'));
+  const proxyPort = 18820;
+  const dashPort = 18821;
+  const proxy = `http://127.0.0.1:${proxyPort}`;
+  const dash = `http://127.0.0.1:${dashPort}`;
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'abdo-proxy-dis-'));
+  const configPath = path.join(tempRoot, 'config.json');
+  const log = path.join(tempRoot, 'proxy.log');
+  const TOK_ALPHA = 'tok-alpha-dis-4401';
+  const TOK_BETA = 'tok-beta-dis-4402';
+  fs.writeFileSync(configPath, JSON.stringify({
+    host: '127.0.0.1',
+    port: proxyPort,
+    defaultMode: 'alpha',
+    modes: [
+      { name: 'alpha', baseUrl: `http://127.0.0.1:${a.port}/v1`, bearerToken: TOK_ALPHA },
+      { name: 'beta', baseUrl: `http://127.0.0.1:${b.port}/v1`, bearerToken: TOK_BETA },
+    ],
+  }, null, 2));
+  const serverFile = fs.existsSync(path.join(__dirname, '..', 'src', 'server.mjs'))
+    ? path.join(__dirname, '..', 'src', 'server.mjs')
+    : path.join(__dirname, 'server.mjs');
+  const dashFile = fs.existsSync(path.join(__dirname, '..', 'src', 'dashboard.mjs'))
+    ? path.join(__dirname, '..', 'src', 'dashboard.mjs')
+    : path.join(__dirname, 'dashboard.mjs');
+  const p = spawn(process.execPath, [serverFile], {
+    env: { ...process.env, ABDO_PROXY_CONFIG: configPath, CHATFLOWAI_PROXY_PORT: String(proxyPort), CHATFLOWAI_PROXY_LOG: log, CHATFLOWAI_HEARTBEAT_MS: '120' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const dchild = spawn(process.execPath, [dashFile], {
+    env: { ...process.env, CHATFLOWAI_DASHBOARD_PORT: String(dashPort), CHATFLOWAI_PROXY_URL: proxy, CHATFLOWAI_PROXY_LOG: log },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  let proxyErr = '';
+  p.stderr.on('data', (d) => (proxyErr += d));
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const waitOk = async (url, label) => {
+    const started = Date.now();
+    for (;;) {
+      try { if ((await fetch(url)).ok) return; } catch {}
+      if (Date.now() - started > 8000) throw new Error(`${label} did not start: ${proxyErr}`);
+      await sleep(80);
+    }
+  };
+  const dashJson = async (urlPath, method = 'GET', body) => {
+    const opts = { method, headers: { Accept: 'application/json' } };
+    if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
+    const res = await fetch(`${dash}${urlPath}`, opts);
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    return { res, text, json };
+  };
+  const proxyPost = async (urlPath, model = 'gpt-6.3-astra') => {
+    const res = await fetch(`${proxy}${urlPath}`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-placeholder', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, input: 'ping', stream: true }),
+    });
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    return { res, text, json };
+  };
+  const disk = () => JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  const noSecrets = (text) => !text.includes(TOK_ALPHA) && !text.includes(TOK_BETA);
+
+  try {
+    await waitOk(`${proxy}/__chatflowai/health`, 'proxy');
+    await waitOk(`${dash}/__dashboard/health`, 'dashboard');
+
+    // Baseline: both providers enabled, alpha active, both legs reachable.
+    let r = await proxyPost('/m/beta/v1/responses');
+    assert.equal(r.res.status, 200);
+    assert.ok(r.text.includes('ok-beta'));
+    const betaHits = () => b.records.length;
+
+    // Disable beta through the provider API (bare payload: keeps key + settings).
+    r = await dashJson('/api/providers', 'POST', { name: 'beta', enabled: false });
+    assert.equal(r.res.status, 200, r.text);
+    assert.equal(r.json.ok, true);
+    const betaInfo = r.json.modes.find((m) => m.name === 'beta');
+    assert.equal(betaInfo.enabled, false, 'disabled provider must report enabled:false');
+    assert.equal(r.json.modes.find((m) => m.name === 'alpha').enabled, true);
+    assert.equal(noSecrets(r.text), true, 'provider toggle response must never expose API keys');
+    // Persisted to disk: enabled:false only on the disabled entry.
+    assert.equal(disk().modes.find((m) => m.name === 'beta').enabled, false);
+    assert.equal(Object.prototype.hasOwnProperty.call(disk().modes.find((m) => m.name === 'alpha'), 'enabled'), false);
+
+    // Disabled provider is used nowhere: explicit /m/beta leg -> 403, no upstream hit.
+    const before = betaHits();
+    r = await proxyPost('/m/beta/v1/responses');
+    assert.equal(r.res.status, 403);
+    assert.equal(r.json.error.type, 'provider_disabled');
+    assert.deepEqual(r.json.error.available, ['alpha']);
+    assert.equal(betaHits(), before, 'disabled provider must receive no upstream traffic');
+
+    // Default /v1 traffic still flows through the enabled provider.
+    r = await proxyPost('/v1/responses');
+    assert.equal(r.res.status, 200);
+    assert.ok(r.text.includes('ok-alpha'));
+
+    // Mode switch onto a disabled provider is refused.
+    r = await fetch(`${proxy}/__chatflowai/mode`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'beta' }),
+    });
+    assert.equal(r.status, 400);
+    const switchBody = await r.json();
+    assert.match(switchBody.error, /disabled/i);
+
+    // Re-enable: the leg serves traffic again immediately and disk flag is dropped.
+    r = await dashJson('/api/providers', 'POST', { name: 'beta', enabled: true });
+    assert.equal(r.res.status, 200, r.text);
+    assert.equal(r.json.modes.find((m) => m.name === 'beta').enabled, true);
+    assert.equal(Object.prototype.hasOwnProperty.call(disk().modes.find((m) => m.name === 'beta'), 'enabled'), false);
+    r = await proxyPost('/m/beta/v1/responses');
+    assert.equal(r.res.status, 200);
+    assert.ok(r.text.includes('ok-beta'));
+
+    // Disabling the ACTIVE provider promotes the next enabled provider.
+    const alphaBefore = a.records.length;
+    r = await dashJson('/api/providers', 'POST', { name: 'alpha', enabled: false });
+    assert.equal(r.res.status, 200, r.text);
+    assert.equal(r.json.mode, 'beta', 'disabling the active provider must promote the next enabled one');
+    assert.equal(disk().defaultMode, 'beta');
+    r = await proxyPost('/v1/responses');
+    assert.equal(r.res.status, 200);
+    assert.ok(r.text.includes('ok-beta'));
+    assert.equal(a.records.length, alphaBefore, 'disabled active provider must receive no new /v1 traffic');
+    r = await proxyPost('/m/alpha/v1/responses');
+    assert.equal(r.res.status, 403);
+    assert.equal(r.json.error.type, 'provider_disabled');
+
+    // setActive on a disabled provider is rejected outright.
+    r = await dashJson('/api/providers', 'POST', { name: 'alpha', enabled: false, setActive: true });
+    assert.equal(r.res.status, 400);
+    assert.match(r.json.error, /disabled/i);
+
+    // Disabling the last remaining provider: /v1 answers 503 until re-enabled.
+    r = await dashJson('/api/providers', 'POST', { name: 'beta', enabled: false });
+    assert.equal(r.res.status, 200, r.text);
+    r = await proxyPost('/v1/responses');
+    assert.equal(r.res.status, 503);
+    assert.equal(r.json.error.type, 'all_providers_disabled');
+    assert.deepEqual(r.json.error.providers.map((p) => [p.name, p.enabled]), [['alpha', false], ['beta', false]]);
+    // Admin surface stays alive so the operator can recover.
+    r = await dashJson('/api/providers');
+    assert.equal(r.res.status, 200);
+    assert.equal(noSecrets(r.text), true);
+    // Recover.
+    r = await dashJson('/api/providers', 'POST', { name: 'beta', enabled: true });
+    assert.equal(r.res.status, 200, r.text);
+    r = await proxyPost('/v1/responses');
+    assert.equal(r.res.status, 200);
+    assert.ok(r.text.includes('ok-beta'));
+  } finally {
+    try { p.kill(); } catch {}
+    try { dchild.kill(); } catch {}
+    try { a.srv.close(); a.srv.closeAllConnections?.(); } catch {}
+    try { b.srv.close(); b.srv.closeAllConnections?.(); } catch {}
+    await sleep(80);
+    fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
 test('dashboard settings API controls Windows startup, creates real shortcuts, validates input and keeps keys private', async () => {
   if (process.platform !== 'win32') return;
   const proxyPort = 18812;
