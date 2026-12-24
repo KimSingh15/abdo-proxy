@@ -49,6 +49,7 @@
   "retryAfterMaxMs": 60000,
   "maxRetries": 5,
   "retryBudgetMs": 30000,
+  "rateLimitPatientMs": 180000,
   "nonRetryableErrorCodes": [
     "service_paused",
     "upstream_unauthorized",

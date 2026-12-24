@@ -623,10 +623,16 @@ const DEFAULTS = {
   retryAfterMaxMs: 60000,
   // Finite retry budget for transient failures: at most maxRetries retries
   // after the first attempt, and no new retry once retryBudgetMs of wall-clock
-  // time would be exceeded (0 disables the time budget). Exhausting the budget
-  // surfaces the last failure instead of hanging the caller forever.
+  // time would be exceeded (0 disables the time budget).
   maxRetries: 5,
   retryBudgetMs: 30000,
+  // Rate limits are time-based: ending the client stream on a 429 kills the
+  // caller's turn (Codex reports a disconnected stream and the user must
+  // continue manually). After the fast-fail budget above is spent on a rate
+  // limit, keep the SSE stream alive with heartbeats and keep retrying up to
+  // this long so the turn survives. 0 disables the patient tail (strict
+  // fail-fast for outer routers). 5xx and hard failures are unaffected.
+  rateLimitPatientMs: 180000,
   // Persistent error codes that must never be retried regardless of the HTTP
   // status (e.g. 503 service_paused, 502 upstream_unauthorized). Relaying these
   // immediately lets an outer router fail over to another provider.
@@ -777,10 +783,13 @@ function loadConfig() {
   if (env.CHATFLOWAI_STALL_TIMEOUT_MS) cfg.precommitStallTimeoutMs = Number(env.CHATFLOWAI_STALL_TIMEOUT_MS);
   if (env.CHATFLOWAI_MAX_RETRIES) cfg.maxRetries = Number(env.CHATFLOWAI_MAX_RETRIES);
   if (env.CHATFLOWAI_RETRY_BUDGET_MS) cfg.retryBudgetMs = Number(env.CHATFLOWAI_RETRY_BUDGET_MS);
+  if (env.CHATFLOWAI_RATE_LIMIT_PATIENT_MS) cfg.rateLimitPatientMs = Number(env.CHATFLOWAI_RATE_LIMIT_PATIENT_MS);
   const parsedMaxRetries = Number(cfg.maxRetries);
   cfg.maxRetries = Number.isFinite(parsedMaxRetries) ? Math.max(0, Math.floor(parsedMaxRetries)) : DEFAULTS.maxRetries;
   const parsedRetryBudget = Number(cfg.retryBudgetMs);
   cfg.retryBudgetMs = Number.isFinite(parsedRetryBudget) && parsedRetryBudget >= 0 ? parsedRetryBudget : DEFAULTS.retryBudgetMs;
+  const parsedPatient = Number(cfg.rateLimitPatientMs);
+  cfg.rateLimitPatientMs = Number.isFinite(parsedPatient) && parsedPatient >= 0 ? parsedPatient : DEFAULTS.rateLimitPatientMs;
   cfg.nonRetryableCodeSet = new Set((Array.isArray(cfg.nonRetryableErrorCodes) ? cfg.nonRetryableErrorCodes : [])
     .map((s) => String(s).trim().toLowerCase()).filter(Boolean));
   if (!Number.isInteger(cfg.port) || cfg.port <= 0 || cfg.port > 65535) {
@@ -1359,6 +1368,23 @@ function retryBudgetStop(stats, retriesUsed, nextDelayMs = 0) {
 }
 
 /**
+ * A rate limit (429 / rate_limit_exceeded) is time-based and clears on the
+ * same upstream. Ending the client stream on it makes Codex report a
+ * disconnected turn, forcing a manual "continue". So rate limits get a
+ * patient tail after the fast-fail budget: heartbeats keep the stream alive
+ * and retries continue up to rateLimitPatientMs. Hard failures and 5xx are
+ * unaffected and still surface so an outer router fails over immediately.
+ */
+function isRateLimitFailure(parsed = null, status = 0, text = '') {
+  if (status === 429) return true;
+  const code = String(parsed?.code ?? '').toLowerCase();
+  const kind = String(parsed?.type ?? '').toLowerCase();
+  if (code === 'rate_limit_exceeded' || code === 'rate_limit_error' || code === 'too_many_requests') return true;
+  if (kind === 'rate_limit_exceeded' || kind === 'rate_limit_error') return true;
+  return /rate.?limit|too many requests|per-minute limit|requests per minute/i.test(`${parsed?.message ?? ''} ${text ?? ''}`);
+}
+
+/**
  * Inspect an error object / error body text and decide whether it describes a
  * transient overload condition worth retrying.
  */
@@ -1687,6 +1713,22 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
     return clientAbort.signal.aborted || res.destroyed;
   }
 
+  // Rate-limit patient tail: after the fast-fail budget is spent on a rate
+  // limit, keep heartbeating and retrying while within rateLimitPatientMs.
+  function rateLimitPatientAllows() {
+    return cfg.rateLimitPatientMs > 0 && nowMs() - stats.t0 < cfg.rateLimitPatientMs;
+  }
+
+  // A rate limit clears on its own. Once the fast-fail budget is spent, extend
+  // it (with heartbeats on the open SSE stream) up to rateLimitPatientMs so a
+  // 429 does not end the caller's turn. Non-rate-limit failures keep the
+  // strict budget so outer routers still fail over on 5xx.
+  function patientBudgetStop(budgetStop, rateLimited, attempt, status, code, reason, waitMs) {
+    if (!budgetStop || !rateLimited || !rateLimitPatientAllows()) return budgetStop;
+    logEvent({ id: stats.id, event: 'retry_patient', attempt, mode: up.name, model: stats.upstreamModel || stats.model, status, code: String(code || ''), reason: String(reason || '').slice(0, 120), waitMs: Math.round(waitMs), elapsedMs: Math.round(nowMs() - stats.t0) });
+    return '';
+  }
+
   function writeClient(s) {
     if (finished || clientGone()) return;
     bytesToClient += Buffer.byteLength(s);
@@ -1884,8 +1926,9 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
         if (retryable) {
           const retryAfter = upstreamRes.headers.get('retry-after');
           lastFailure = summarizeErrorText(status, text) + (parsed.message ? ` "${parsed.message.slice(0, 80)}"` : '');
+          const rateLimited = isRateLimitFailure(parsed, status, text);
           const delay = backoffDelay(stats.retries + 1, retryAfter);
-          const budgetStop = retryBudgetStop(stats, transientRetries, delay);
+          const budgetStop = patientBudgetStop(retryBudgetStop(stats, transientRetries, delay), rateLimited, attempt, status, code, parsed.message, delay);
           if (budgetStop) {
             logEvent({ id: stats.id, event: 'retry_exhausted', attempt, mode: up.name, model: stats.upstreamModel || stats.model, status, code, reason: parsed.message.slice(0, 120), stop: budgetStop, retries: stats.retries, elapsedMs: Math.round(nowMs() - stats.t0) });
             endStreamingExhausted({ stopReason: budgetStop, status, parsed, text });
@@ -2100,7 +2143,20 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
         stats.statuses.push(`${status}:${retryThisAttempt.code || 'retry'}`);
         const retryDelay = backoffDelay(stats.retries + 1, retryThisAttempt.retryAfter);
         if (!retryThisAttempt.compact) {
-          const budgetStop = retryBudgetStop(stats, transientRetries, retryDelay);
+          const rateLimited = isRateLimitFailure(
+            { code: retryThisAttempt.code, message: retryThisAttempt.message },
+            retryThisAttempt.status,
+            retryThisAttempt.reason,
+          );
+          const budgetStop = patientBudgetStop(
+            retryBudgetStop(stats, transientRetries, retryDelay),
+            rateLimited,
+            attempt,
+            retryThisAttempt.status,
+            retryThisAttempt.code,
+            retryThisAttempt.message || lastFailure,
+            retryDelay,
+          );
           if (budgetStop) {
             logEvent({ id: stats.id, event: 'retry_exhausted', attempt, mode: up.name, model: stats.upstreamModel || stats.model, status: retryThisAttempt.status, code: retryThisAttempt.code, reason: lastFailure.slice(0, 120), detail: retryThisAttempt.detail, stop: budgetStop, retries: stats.retries, elapsedMs: Math.round(nowMs() - stats.t0) });
             endStreamingExhausted({

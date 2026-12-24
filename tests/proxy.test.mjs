@@ -72,6 +72,9 @@ function startMock() {
         case '429x2-ok':
           if (n <= 2) return queueFull(res);
           return writeFullOk(res);
+        case '429x3-ok':
+          if (n <= 3) return queueFull(res);
+          return writeFullOk(res);
         case '503-ok':
           if (n === 1) {
             res.writeHead(503, { 'Content-Type': 'application/json' });
@@ -279,6 +282,19 @@ test('429 gateway_queue_full x2 then success: one uninterrupted SSE stream', asy
   assert.equal(l.attempts, 3);
   assert.equal(l.retries, 2);
   assert.deepEqual(l.statuses, ['429:gateway_queue_full', '429:gateway_queue_full', '200']);
+});
+
+test('429 past maxRetries keeps the stream alive via patient tail and completes', async () => {
+  const r = await post('429x3-ok');
+  assert.equal(r.res.status, 200);
+  assert.equal(r.deltas, 'pong');
+  assert.ok(r.events.some((e) => e.type === 'response.completed'));
+  assert.ok(r.text.includes(': chatflowai-proxy'), 'heartbeats keep the client stream open');
+  assert.equal(r.events.some((e) => e.type === 'error'), false, '429 must not end the turn with an error event');
+  assert.equal(hits['429x3-ok'], 4, 'retries continue past maxRetries while within the patient window');
+  const l = lastRequestLog();
+  assert.equal(l.outcome, 'ok');
+  assert.equal(l.attempts, 4);
 });
 
 test('503 then success is retried transparently', async () => {
