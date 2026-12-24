@@ -217,6 +217,13 @@
   .mode-badge.def { color: var(--mint); border-color: rgba(61, 220, 151, 0.35); background: var(--mint-dim); }
   .mode-badge.hot { color: var(--amber); border-color: rgba(245, 185, 66, 0.4); background: var(--amber-dim); }
   .mode-badge.off { color: #f0d9a8; border-color: rgba(245, 185, 66, 0.45); background: var(--amber-dim); }
+  .mode-badge.keys { color: #7dd3fc; border-color: rgba(56, 189, 248, 0.35); background: rgba(56, 189, 248, 0.1); }
+  .key-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .key-chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 4px 2px 9px; border-radius: 99px; border: 1px solid rgba(56, 189, 248, 0.3); background: rgba(56, 189, 248, 0.07); color: var(--muted); font-family: var(--mono); font-size: 11px; }
+  .key-chip-x { border: 0; background: transparent; color: var(--faint); font-size: 13px; line-height: 1; padding: 0 4px; cursor: pointer; border-radius: 50%; }
+  .key-chip-x:hover { color: #ff9d9d; }
+  .key-strategy { display: grid; grid-template-columns: 1fr 170px; gap: 10px; align-items: start; }
+  .key-strategy select, .key-strategy input { width: 100%; box-sizing: border-box; }
   .mode-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .mode-policy { display: flex; flex-direction: column; gap: 3px; margin-top: 2px; padding: 7px 9px; border-radius: 9px; border: 1px solid rgba(148, 163, 184, 0.1); background: rgba(4, 8, 14, 0.32); }
   .policy-line { display: grid; grid-template-columns: 78px minmax(0, 1fr); gap: 8px; align-items: baseline; }
@@ -826,14 +833,29 @@
           <span class="field-hint">OpenAI-compatible base URL ending in <code>/v1</code>.</span>
         </label>
       </div>
-      <label class="field">
-        <span class="field-label">API key <em id="pfTokenOptional">optional for keyless local upstreams</em></span>
+      <div class="field">
+        <span class="field-label">API keys <em id="pfTokenOptional">optional for keyless local upstreams</em></span>
+        <div id="pfKeyChips" class="key-chips" hidden></div>
         <div class="secret-wrap">
           <input id="pfToken" type="password" placeholder="sk-..." autocomplete="new-password" spellcheck="false">
           <button id="pfTokenToggle" class="secret-toggle" type="button">Show</button>
         </div>
         <span class="field-hint" id="pfTokenHint">Stored only in your local config.json. The dashboard never displays a saved key again.</span>
-      </label>
+        <div class="key-strategy" id="pfStrategyRow" hidden>
+          <label class="field">
+            <span class="field-label">Key rotation</span>
+            <select id="pfKeyStrategy">
+              <option value="round-robin">round-robin — each request starts on the next key</option>
+              <option value="round-robin-sticky">round-robin-sticky — keep a key for N requests</option>
+              <option value="fill-first">fill-first — always start on the first key</option>
+            </select>
+          </label>
+          <label class="field" id="pfStickyWrap" hidden>
+            <span class="field-label">Requests per key</span>
+            <input id="pfStickyLimit" type="number" min="1" step="1" value="3">
+          </label>
+        </div>
+      </div>
       <div class="form-row-2">
         <label class="field">
           <span class="field-label">User-Agent <em>optional</em></span>
@@ -973,7 +995,7 @@
   };
   let pollTimer = null;
   let toastTimer = null;
-  const providerModalState = { editing: null, saving: false };
+  const providerModalState = { editing: null, saving: false, keys: [], removed: [] };
   let lastProviderFocus = null;
   const settingsState = { info: null, loading: false, busy: false, pendingStartup: null };
   let lastSettingsFocus = null;
@@ -1332,6 +1354,7 @@
       top.append(filterBtn);
       if (isDefault) top.append(el('span', 'mode-badge def', 'active'));
       if (isDisabled) top.append(el('span', 'mode-badge off', 'disabled'));
+      if (pm && (pm.keyCount || 0) > 1) top.append(el('span', 'mode-badge keys', pm.keyCount + ' keys'));
       if (m.active > 0) top.append(el('span', 'mode-badge hot', m.active + ' retrying'));
       card.append(top);
 
@@ -1354,6 +1377,11 @@
         policyBox.append(line);
       };
       if (pm) {
+        if ((pm.keyCount || 0) > 1) {
+          const strat = pm.keyStrategy || 'round-robin';
+          const desc = strat === 'round-robin-sticky' ? 'round-robin-sticky · ' + (pm.stickyRoundRobinLimit || 3) + '/key' : strat;
+          addPolicyLine('keys', pm.keyCount + ' · ' + desc, '', 'Multiple API keys rotate across requests (' + desc + '). Managed in the provider editor.');
+        }
         const allowed = Array.isArray(pm.allowedModels) ? pm.allowedModels : [];
         if (allowed.length) addPolicyLine('whitelist', allowed.join(', '), 'allow', 'Only these requested models are accepted: ' + allowed.join(', '));
         else addPolicyLine('whitelist', 'all models except blocked', 'pass', 'No whitelist configured on this provider');
@@ -1403,7 +1431,7 @@
       const editBtn = el('button', 'mini-btn', 'Edit');
       editBtn.type = 'button';
       editBtn.disabled = !canManage;
-      editBtn.title = canManage ? 'Edit ' + m.name + ': API key, whitelist, blocked list and aliases' : 'Proxy offline';
+      editBtn.title = canManage ? 'Edit ' + m.name + ': API keys, whitelist, blocked list and aliases' : 'Proxy offline';
       editBtn.addEventListener('click', () => openProviderModal(m.name));
       actions.append(editBtn);
       if (!isDisabled) {
@@ -1802,6 +1830,23 @@
       ? 'Global deny-list applied to every provider: ' + g.join(', ') + '. It is combined with the extra blocked models above. Change top-level blockedModels in config.json to adjust the global list.'
       : 'Global deny-list is empty. Only the provider whitelist and extra blocked models above apply.';
   }
+  function renderKeyChips() {
+    const host = $('pfKeyChips');
+    host.innerHTML = '';
+    const st = providerModalState;
+    const chips = st.keys.filter((k) => !st.removed.includes(k.idx));
+    host.hidden = !chips.length;
+    for (const c of chips) {
+      const chip = el('span', 'key-chip', c.mask);
+      const x = el('button', 'key-chip-x', '×');
+      x.type = 'button';
+      x.title = 'Remove this key from the provider';
+      x.setAttribute('aria-label', 'Remove key ' + c.mask);
+      x.addEventListener('click', () => { st.removed.push(c.idx); renderKeyChips(); });
+      chip.append(x);
+      host.append(chip);
+    }
+  }
   function openProviderModal(name) {
     const d = state.data;
     const online = !!(d && d.proxy && d.proxy.up);
@@ -1828,11 +1873,26 @@
     $('pfEnabled').checked = editing ? editing.enabled !== false : true;
     const tokenInput = $('pfToken');
     tokenInput.value = '';
-    tokenInput.placeholder = isEdit && editing.hasToken ? 'Leave blank to keep the saved API key' : 'sk-...';
-    $('pfTokenHint').textContent = isEdit && editing.hasToken
-      ? 'A saved API key exists. Leave this field blank to keep it, or type a new key to replace it. Saved keys are never displayed.'
-      : 'Stored only in your local config.json. The dashboard never displays a saved key again.';
-    $('pfTokenOptional').textContent = isEdit && editing.hasToken ? 'leave blank to keep existing key' : 'optional for keyless local upstreams';
+    // Multi-key state: saved keys exist only as masked previews, so edits are
+    // incremental (add a typed key, remove saved ones by chip index).
+    providerModalState.keys = isEdit && Array.isArray(editing.keyMasks) ? editing.keyMasks.map((mask, idx) => ({ mask, idx })) : [];
+    providerModalState.removed = [];
+    renderKeyChips();
+    const keyCount = isEdit ? (editing.keyCount || (editing.hasToken ? 1 : 0)) : 0;
+    tokenInput.placeholder = !isEdit ? 'sk-...' : keyCount > 0 ? 'Type a new key to ADD it to this provider' : 'sk-...';
+    $('pfTokenHint').textContent = !isEdit
+      ? 'Stored only in your local config.json. The dashboard never displays a saved key again.'
+      : keyCount > 1
+        ? 'This provider has ' + keyCount + ' keys (shown masked above). Requests rotate across them; type here to add another, or remove saved keys with the × buttons.'
+        : keyCount === 1
+          ? 'A saved API key exists. Type a new key to replace it, or leave blank to keep it. Saved keys are never displayed.'
+          : 'Stored only in your local config.json. The dashboard never displays a saved key again.';
+    $('pfTokenOptional').textContent = isEdit && keyCount > 0 ? 'add or remove keys below' : 'optional for keyless local upstreams';
+    const stratRow = $('pfStrategyRow');
+    stratRow.hidden = !(isEdit && keyCount > 1);
+    $('pfKeyStrategy').value = isEdit && editing.keyStrategy ? editing.keyStrategy : 'round-robin';
+    $('pfStickyLimit').value = isEdit && Number.isInteger(editing.stickyRoundRobinLimit) ? editing.stickyRoundRobinLimit : 3;
+    $('pfStickyWrap').hidden = $('pfKeyStrategy').value !== 'round-robin-sticky';
     setTokenVisibility(false);
     $('pfUserAgent').value = editing && editing.userAgent ? editing.userAgent : '';
     $('pfOriginator').value = editing && editing.originator ? editing.originator : '';
@@ -1872,6 +1932,9 @@
     $('providerModal').hidden = true;
     $('providerModalBackdrop').hidden = true;
     $('pfToken').value = '';
+    providerModalState.keys = [];
+    providerModalState.removed = [];
+    renderKeyChips();
     setTokenVisibility(false);
     providerModalState.editing = null;
     if (lastProviderFocus && typeof lastProviderFocus.focus === 'function') {
@@ -1926,7 +1989,18 @@
       return;
     }
     const payload = { name, baseUrl, model, modelAliases: aliases, allowedModels, blockedModels, userAgent, originator, version, enabled: $('pfEnabled').checked, setActive };
-    if (token) payload.bearerToken = token;
+    if (editingName) {
+      // Editing: manage keys incrementally. Never send bearerToken here — a
+      // legacy single-key payload would replace the whole pool.
+      if (token) payload.addKeys = [token];
+      if (providerModalState.removed.length) payload.removeKeyIndexes = [...new Set(providerModalState.removed)];
+      if (!$('pfStrategyRow').hidden) {
+        payload.keyStrategy = $('pfKeyStrategy').value;
+        if (payload.keyStrategy === 'round-robin-sticky') payload.stickyRoundRobinLimit = Number($('pfStickyLimit').value) || 3;
+      }
+    } else if (token) {
+      payload.bearerToken = token;
+    }
     providerModalState.saving = true;
     const saveBtn = $('pfSave');
     const delBtn = $('pfDelete');
@@ -2318,6 +2392,7 @@
   $('providerForm').addEventListener('submit', submitProviderForm);
   $('pfDelete').addEventListener('click', deleteProviderFromModal);
   $('pfTokenToggle').addEventListener('click', () => setTokenVisibility($('pfToken').type === 'password'));
+  $('pfKeyStrategy').addEventListener('change', () => { $('pfStickyWrap').hidden = $('pfKeyStrategy').value !== 'round-robin-sticky'; });
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
     if (!$('settingsModal').hidden) closeSettingsModal();

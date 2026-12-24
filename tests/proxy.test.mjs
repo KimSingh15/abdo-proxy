@@ -1735,6 +1735,194 @@ test('provider disable/enable: disabled provider is used nowhere until re-enable
   }
 });
 
+test('multi-key pools: round-robin rotates keys per request and per retry, fill-first pins, dead keys self-bypass, dashboard manages keys by index with masked previews', async () => {
+  const a = await startAuxMock((req, res, rec) => {
+    // Key DEAD is permanently bad: retryable 503, so a request that starts on
+    // it must rotate to the next key on its retry (retry logic untouched).
+    if (rec.auth === `Bearer ${DEAD}`) {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { code: 'service_unavailable', message: 'busy', type: 'server_error' } }));
+      return;
+    }
+    writeFullOk(res, 'ok-multi');
+  });
+  const proxyPort = 18830;
+  const proxy = `http://127.0.0.1:${proxyPort}`;
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'abdo-proxy-keys-'));
+  const configPath = path.join(tempRoot, 'config.json');
+  const log = path.join(tempRoot, 'proxy.log');
+  const K1 = 'mk-k1-aaa-0001', K2 = 'mk-k2-bbb-0002', K3 = 'mk-k3-ccc-0003';
+  const F1 = 'mk-f1-ddd-0004', F2 = 'mk-f2-eee-0005';
+  const DEAD = 'mk-k4-fff-0006', K5 = 'mk-k5-ggg-0007', K6 = 'mk-k6-hhh-0008';
+  const LEG = 'mk-leg-iii-0009';
+  const M1 = 'mk-m1-jjj-0010', M2 = 'mk-m2-kkk-0011', M3 = 'mk-m3-lll-0012', M4 = 'mk-m4-mmm-0013';
+  const S1 = 'mk-s1-nnn-0014';
+  const SECRETS = [K1, K2, K3, F1, F2, DEAD, K5, K6, LEG, M1, M2, M3, M4, S1];
+  const noSecrets = (text) => !SECRETS.some((s) => text.includes(s));
+  fs.writeFileSync(configPath, JSON.stringify({
+    host: '127.0.0.1',
+    port: proxyPort,
+    defaultMode: 'legacy',
+    modes: [
+      { name: 'pool', baseUrl: `http://127.0.0.1:${a.port}/v1`, bearerTokens: [K1, K2, K3] },
+      { name: 'fill', baseUrl: `http://127.0.0.1:${a.port}/v1`, bearerTokens: [F1, F2], keyStrategy: 'fill-first' },
+      { name: 'pool2', baseUrl: `http://127.0.0.1:${a.port}/v1`, bearerTokens: [DEAD, K5, K6] },
+      { name: 'legacy', baseUrl: `http://127.0.0.1:${a.port}/v1`, bearerToken: LEG },
+    ],
+  }, null, 2));
+  const serverFile = fs.existsSync(path.join(__dirname, '..', 'src', 'server.mjs'))
+    ? path.join(__dirname, '..', 'src', 'server.mjs')
+    : path.join(__dirname, 'server.mjs');
+  const p = spawn(process.execPath, [serverFile], {
+    env: { ...process.env, ABDO_PROXY_CONFIG: configPath, CHATFLOWAI_PROXY_PORT: String(proxyPort), CHATFLOWAI_PROXY_LOG: log,
+      CHATFLOWAI_HEARTBEAT_MS: '120', CHATFLOWAI_MAX_RETRIES: '2', CHATFLOWAI_RETRY_BUDGET_MS: '0',
+      CHATFLOWAI_BACKOFF_INITIAL_MS: '80', CHATFLOWAI_BACKOFF_MAX_MS: '200' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  let proxyErr = '';
+  p.stderr.on('data', (d) => (proxyErr += d));
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const waitOk = async (url, label) => {
+    const started = Date.now();
+    for (;;) {
+      try { if ((await fetch(url)).ok) return; } catch {}
+      if (Date.now() - started > 8000) throw new Error(`${label} did not start: ${proxyErr}`);
+      await sleep(80);
+    }
+  };
+  const legPost = async (urlPath) => {
+    const res = await fetch(`${proxy}${urlPath}`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-placeholder', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'gpt-6.3-astra', input: 'ping', stream: true }),
+    });
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    return { res, text, json };
+  };
+  const apiJson = async (urlPath, method = 'GET', body) => {
+    const opts = { method, headers: { Accept: 'application/json' } };
+    if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
+    const res = await fetch(`${proxy}${urlPath}`, opts);
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    return { res, text, json };
+  };
+  const disk = () => JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  const requestLogs = () => fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((e) => e.event === 'request');
+  const auths = () => a.records.map((r) => r.auth);
+
+  try {
+    await waitOk(`${proxy}/__chatflowai/health`, 'proxy');
+
+    // Health/API surfaces report the pool without ever exposing raw keys.
+    let r = await apiJson('/__chatflowai/providers');
+    assert.equal(r.res.status, 200);
+    const info = (name) => r.json.modes.find((m) => m.name === name);
+    assert.equal(info('pool').keyCount, 3);
+    assert.deepEqual(info('pool').keyMasks, ['····0001', '····0002', '····0003']);
+    assert.equal(info('pool').keyStrategy, 'round-robin');
+    assert.equal(info('pool').hasToken, true);
+    assert.equal(info('fill').keyStrategy, 'fill-first');
+    assert.equal(info('legacy').keyCount, 1);
+    assert.equal(info('legacy').keyStrategy, null);
+    assert.equal(noSecrets(r.text), true, 'providers response must never expose raw keys');
+
+    // round-robin (default): each new request starts on the next key.
+    for (let i = 0; i < 4; i++) {
+      r = await legPost('/m/pool/v1/responses');
+      assert.equal(r.res.status, 200);
+    }
+    assert.deepEqual(auths(), [`Bearer ${K1}`, `Bearer ${K2}`, `Bearer ${K3}`, `Bearer ${K1}`]);
+
+    // fill-first: every request starts on key 0.
+    a.records.length = 0;
+    for (let i = 0; i < 3; i++) {
+      r = await legPost('/m/fill/v1/responses');
+      assert.equal(r.res.status, 200);
+    }
+    assert.deepEqual(auths(), [`Bearer ${F1}`, `Bearer ${F1}`, `Bearer ${F1}`]);
+
+    // Retries rotate within one request: start key DEAD fails (retryable 503),
+    // the retry is served by the next key in the pool; request log records it.
+    a.records.length = 0;
+    const beforeLogs = requestLogs().length;
+    r = await legPost('/m/pool2/v1/responses');
+    assert.equal(r.res.status, 200);
+    assert.deepEqual(auths(), [`Bearer ${DEAD}`, `Bearer ${K5}`]);
+    const newLogs = requestLogs().slice(beforeLogs);
+    assert.equal(newLogs.length, 1);
+    assert.equal(newLogs[0].keyIndex, 1, 'request summary must record the key index of the successful attempt');
+
+    // Dead key self-bypass: the next request starts past the dead key and
+    // succeeds on the first attempt (no retry-logic change needed).
+    a.records.length = 0;
+    r = await legPost('/m/pool2/v1/responses');
+    assert.equal(r.res.status, 200);
+    assert.deepEqual(auths(), [`Bearer ${K5}`]);
+
+    // Legacy single-key mode via /v1 default routing is unaffected.
+    a.records.length = 0;
+    r = await legPost('/v1/responses');
+    assert.equal(r.res.status, 200);
+    assert.deepEqual(auths(), [`Bearer ${LEG}`]);
+
+    // API: create a multi-key provider with a sticky strategy; persisted whole.
+    r = await apiJson('/__chatflowai/providers', 'POST', { name: 'multi', baseUrl: `http://127.0.0.1:${a.port}/v1`, bearerTokens: [M1, M2, M3], keyStrategy: 'round-robin-sticky', stickyRoundRobinLimit: 2 });
+    assert.equal(r.res.status, 200, r.text);
+    assert.equal(r.json.created, true);
+    assert.equal(r.json.provider.keyCount, 3);
+    assert.equal(r.json.provider.keyStrategy, 'round-robin-sticky');
+    assert.equal(noSecrets(r.text), true);
+    const multiDisk = () => disk().modes.find((m) => m.name === 'multi');
+    assert.deepEqual(multiDisk().bearerTokens, [M1, M2, M3]);
+    assert.equal(multiDisk().keyStrategy, 'round-robin-sticky');
+    assert.equal(multiDisk().stickyRoundRobinLimit, 2);
+    assert.equal(Object.prototype.hasOwnProperty.call(multiDisk(), 'bearerToken'), false, 'multi-key pools persist as bearerTokens only');
+
+    // sticky: requests 1-2 on key 0, request 3 advances to key 1.
+    a.records.length = 0;
+    for (let i = 0; i < 3; i++) {
+      r = await legPost('/m/multi/v1/responses');
+      assert.equal(r.res.status, 200);
+    }
+    assert.deepEqual(auths(), [`Bearer ${M1}`, `Bearer ${M1}`, `Bearer ${M2}`]);
+
+    // Editing by index: drop key 0, add a new key (dashboard only has masks).
+    r = await apiJson('/__chatflowai/providers', 'POST', { name: 'multi', removeKeyIndexes: [0], addKeys: [M4] });
+    assert.equal(r.res.status, 200, r.text);
+    assert.equal(r.json.provider.keyCount, 3);
+    assert.deepEqual(multiDisk().bearerTokens, [M2, M3, M4]);
+    assert.equal(noSecrets(r.text), true);
+
+    // Removing down to one key collapses back to the legacy single-key shape.
+    r = await apiJson('/__chatflowai/providers', 'POST', { name: 'multi', removeKeyIndexes: [1, 2] });
+    assert.equal(r.res.status, 200, r.text);
+    assert.equal(r.json.provider.keyCount, 1);
+    assert.equal(multiDisk().bearerToken, M2);
+    assert.equal(Object.prototype.hasOwnProperty.call(multiDisk(), 'bearerTokens'), false, 'single-key pools persist as bearerToken only');
+
+    // Invalid strategy is rejected; a legacy single-key create still works.
+    r = await apiJson('/__chatflowai/providers', 'POST', { name: 'bogus-strat', baseUrl: `http://127.0.0.1:${a.port}/v1`, bearerTokens: [M1, M2], keyStrategy: 'not-a-strategy' });
+    assert.equal(r.res.status, 400);
+    r = await apiJson('/__chatflowai/providers', 'POST', { name: 'single', baseUrl: `http://127.0.0.1:${a.port}/v1`, bearerToken: S1 });
+    assert.equal(r.res.status, 200, r.text);
+    assert.equal(r.json.provider.keyCount, 1);
+    assert.equal(noSecrets(r.text), true);
+    const singleDisk = () => disk().modes.find((m) => m.name === 'single');
+    assert.equal(singleDisk().bearerToken, S1);
+    assert.equal(Object.prototype.hasOwnProperty.call(singleDisk(), 'bearerTokens'), false);
+  } finally {
+    try { p.kill(); } catch {}
+    try { a.srv.close(); a.srv.closeAllConnections?.(); } catch {}
+    await sleep(80);
+    fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
 test('dashboard settings API controls Windows startup, creates real shortcuts, validates input and keeps keys private', async () => {
   if (process.platform !== 'win32') return;
   const proxyPort = 18812;

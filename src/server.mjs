@@ -161,9 +161,27 @@ function normalizeModelList(raw) {
   return out;
 }
 
+/** Accept an array or newline/comma-separated string of API keys; dedupes (case-insensitive). */
+function normalizeTokens(raw) {
+  const arr = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(/[\n,]+/) : [];
+  const out = [];
+  const seen = new Set();
+  for (const t of arr) {
+    const v = String(t ?? '').trim();
+    if (!v) continue;
+    const k = v.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(v);
+  }
+  return out;
+}
+
+/** Multi-key rotation strategies (mirrors 9Router's provider strategies). */
+const KEY_STRATEGIES = new Set(['round-robin', 'round-robin-sticky', 'fill-first']);
+
 /** Accept an object or "from = to" lines (one per line) for modelAliases. */
-function normalizeAliases(raw) {
-  let src = raw;
+function normalizeAliases(raw) {  let src = raw;
   if (typeof raw === 'string') {
     const map = {};
     for (const line of raw.split(/\r?\n/)) {
@@ -201,6 +219,15 @@ function toUpstreamEntry(raw, fallbackName) {
   // Optional per-mode credential. When omitted, the client's Authorization
   // header is forwarded unchanged (legacy single-upstream behaviour).
   if (raw.bearerToken) out.bearerToken = String(raw.bearerToken).trim();
+  // Optional multi-key pool: several credentials for one upstream, rotated per
+  // request/attempt (see pickKey). A legacy single bearerToken is a pool of 1.
+  const tokens = normalizeTokens(raw.bearerTokens);
+  if (tokens.length) out.bearerTokens = tokens;
+  // Key rotation strategy for pools with more than one key.
+  const strategy = String(raw.keyStrategy ?? '').trim();
+  if (KEY_STRATEGIES.has(strategy)) out.keyStrategy = strategy;
+  const stickyLimit = Number(raw.stickyRoundRobinLimit);
+  if (Number.isInteger(stickyLimit) && stickyLimit > 0) out.stickyRoundRobinLimit = stickyLimit;
   if (typeof raw.userAgent === 'string' && raw.userAgent.trim()) out.userAgent = raw.userAgent.trim();
   if (typeof raw.originator === 'string' && raw.originator.trim()) out.originator = raw.originator.trim();
   if (typeof raw.version === 'string' && raw.version.trim()) out.version = raw.version.trim();
@@ -299,6 +326,12 @@ function loadConfig() {
     if (names.has(u.name)) throw new Error(`duplicate mode name "${u.name}"`);
     names.add(u.name);
   }
+  // Resolve each mode's key pool: bearerTokens wins; else the legacy single
+  // bearerToken becomes a 1-key pool; else keyless (client header forwarded).
+  for (const u of list) {
+    u.bearerTokens = u.bearerTokens?.length ? u.bearerTokens : normalizeTokens(u.bearerToken ? [u.bearerToken] : []);
+    u.bearerToken = u.bearerTokens[0] || '';
+  }
   cfg.upstreams = list;
   const wanted = String(env.CHATFLOWAI_DEFAULT_MODE || env.CHATFLOWAI_ACTIVE_UPSTREAM || cfg.defaultMode || cfg.activeUpstream || '').trim();
   const wantedEntry = names.has(wanted) ? list.find((u) => u.name === wanted) : null;
@@ -330,6 +363,65 @@ function getMode(name) {
 // A provider is disabled only by an explicit `enabled: false`; absent = enabled.
 function isEnabled(mode) {
   return !!mode && mode.enabled !== false;
+}
+
+// ---------------------------------------------------------------------------
+// Multi-key rotation. Pools of 1 (or 0) always resolve to that single key, so
+// single-key providers behave byte-for-byte as before. Rotation state is a
+// module-level pointer per mode name; stale pointers are harmless (indices are
+// taken modulo the pool size).
+// ---------------------------------------------------------------------------
+const keyStartPtr = new Map(); // mode name -> { idx, stickyLeft }
+
+function modeKeyCount(mode) {
+  return mode?.bearerTokens?.length || 0;
+}
+
+/**
+ * Start index for a new request, per the mode's strategy:
+ * - round-robin: advance the pointer every request (spreads quota usage)
+ * - round-robin-sticky: advance every stickyRoundRobinLimit requests
+ * - fill-first: never advance (always key 0; retries still walk the pool)
+ */
+function nextKeyStart(mode) {
+  const n = modeKeyCount(mode);
+  if (n <= 1) return 0;
+  if (!mode.keyStrategy || mode.keyStrategy === 'round-robin') {
+    const st = keyStartPtr.get(mode.name) || { idx: 0 };
+    const cur = st.idx;
+    st.idx = (st.idx + 1) % n;
+    keyStartPtr.set(mode.name, st);
+    return cur;
+  }
+  if (mode.keyStrategy === 'round-robin-sticky') {
+    const limit = Math.max(1, mode.stickyRoundRobinLimit || 3);
+    // Stay on the current key for `limit` requests, then advance. A fresh
+    // state starts on key 0, so a limit of 1 degrades to plain round-robin.
+    const st = keyStartPtr.get(mode.name) || { idx: 0, served: 0 };
+    if (st.served < limit) {
+      st.served++;
+      keyStartPtr.set(mode.name, st);
+      return st.idx;
+    }
+    st.idx = (st.idx + 1) % n;
+    st.served = 1;
+    keyStartPtr.set(mode.name, st);
+    return st.idx;
+  }
+  return 0; // fill-first
+}
+
+/** Index of the key an attempt uses (attempts walk the pool from keyStart). */
+function keyIndexOf(mode, attempt, keyStart) {
+  const n = modeKeyCount(mode);
+  return n > 0 ? (keyStart + Math.max(1, attempt) - 1) % n : -1;
+}
+
+/** The credential for a given attempt; '' when the mode is keyless. */
+function pickKey(mode, attempt, keyStart) {
+  const n = modeKeyCount(mode);
+  if (!n) return '';
+  return mode.bearerTokens[keyIndexOf(mode, attempt, keyStart)];
 }
 
 // ---------------------------------------------------------------------------
@@ -612,7 +704,13 @@ function publicModeInfo() {
     userAgent: u.userAgent || cfg.userAgent,
     originator: u.originator || cfg.originator,
     version: u.version || cfg.version,
-    hasToken: !!u.bearerToken,
+    hasToken: modeKeyCount(u) > 0,
+    keyCount: modeKeyCount(u),
+    // Masked previews (last 4 chars only, like 9Router's key rows) so the
+    // dashboard can list and manage keys without ever exposing them.
+    keyMasks: modeKeyCount(u) ? u.bearerTokens.map((k) => '····' + k.slice(-4)) : null,
+    keyStrategy: modeKeyCount(u) > 1 ? (KEY_STRATEGIES.has(u.keyStrategy) ? u.keyStrategy : 'round-robin') : null,
+    stickyRoundRobinLimit: modeKeyCount(u) > 1 ? (Number.isInteger(u.stickyRoundRobinLimit) ? u.stickyRoundRobinLimit : 3) : null,
     enabled: isEnabled(u),
     active: !!active && u.name === active.name,
   }));
@@ -639,7 +737,14 @@ function providerValidationError(message) {
 
 function modeToDisk(u) {
   const out = { name: u.name, baseUrl: u.baseUrl };
-  if (u.bearerToken) out.bearerToken = u.bearerToken;
+  if (u.bearerTokens?.length > 1) {
+    // Multi-key pool: persisted as bearerTokens (never also as bearerToken).
+    out.bearerTokens = [...u.bearerTokens];
+    if (KEY_STRATEGIES.has(u.keyStrategy)) out.keyStrategy = u.keyStrategy;
+    if (Number.isInteger(u.stickyRoundRobinLimit) && u.stickyRoundRobinLimit > 0) out.stickyRoundRobinLimit = u.stickyRoundRobinLimit;
+  } else if (u.bearerToken) {
+    out.bearerToken = u.bearerToken;
+  }
   if (u.userAgent) out.userAgent = u.userAgent;
   if (u.originator) out.originator = u.originator;
   if (u.version) out.version = u.version;
@@ -670,11 +775,36 @@ function buildModeFromApi(raw, existing) {
   }
   const next = { name, baseUrl: rawBase.replace(/\/+$/, '') };
 
-  let token = existing?.bearerToken || '';
-  if (raw.clearBearerToken === true) token = '';
+  // Key pool. Legacy single bearerToken/apiKey input replaces the pool with one
+  // key; bearerTokens replaces it wholesale; addKeys/removeKeyIndexes edit an
+  // existing pool in place (the dashboard only ever sees masked previews, so it
+  // cannot send full keys back).
+  let pool = modeKeyCount(existing) ? [...existing.bearerTokens] : [];
+  if (raw.clearBearerToken === true) pool = [];
+  if (Array.isArray(raw.removeKeyIndexes)) {
+    const drop = new Set(raw.removeKeyIndexes.map(Number).filter((i) => Number.isInteger(i) && i >= 0 && i < pool.length));
+    pool = pool.filter((_, i) => !drop.has(i));
+  }
+  if (Array.isArray(raw.addKeys)) {
+    for (const k of raw.addKeys) {
+      const v = String(k ?? '').trim();
+      if (v && !pool.some((p) => p.toLowerCase() === v.toLowerCase())) pool.push(v);
+    }
+  }
+  if (has('bearerTokens')) pool = normalizeTokens(raw.bearerTokens);
   const tokenInput = has('bearerToken') ? raw.bearerToken : raw.apiKey;
-  if (typeof tokenInput === 'string' && tokenInput.trim()) token = tokenInput.trim();
-  if (token) next.bearerToken = token;
+  if (typeof tokenInput === 'string' && tokenInput.trim()) pool = [tokenInput.trim()];
+  // Resolve the runtime pool (empty = keyless, client header is forwarded).
+  next.bearerTokens = pool;
+  next.bearerToken = pool[0] || '';
+  // Rotation strategy is only meaningful for multi-key pools.
+  if (has('keyStrategy')) {
+    const s = String(raw.keyStrategy ?? '').trim();
+    if (s && !KEY_STRATEGIES.has(s)) throw providerValidationError(`keyStrategy must be one of: ${[...KEY_STRATEGIES].join(', ')}`);
+    if (s) next.keyStrategy = s;
+  }
+  const stickyLimit = has('stickyRoundRobinLimit') ? Number(raw.stickyRoundRobinLimit) : existing?.stickyRoundRobinLimit;
+  if (Number.isInteger(stickyLimit) && stickyLimit > 0) next.stickyRoundRobinLimit = stickyLimit;
 
   const model = has('model') ? String(raw.model ?? '').trim() : existing?.model || '';
   if (model) next.model = model;
@@ -942,12 +1072,12 @@ function isTurnLimitError(text) {
   return /session_turn_limit_exceeded|\b\d+\s*model\s*turns\b|\d+\s*轮|(?:session|会话)[^\r\n]{0,40}达到上限/i.test(String(text || ''));
 }
 
-async function compactRequestBuffer(bodyBuf, upstream, reason, signal, req) {
+async function compactRequestBuffer(bodyBuf, upstream, reason, signal, req, keyInfo = {}) {
   if (!cfg.compaction.enabled || req.method !== 'POST' || !/^\/v1\/(responses|chat\/completions)(?:\?|$)/.test(req.url)) return null;
   let body;
   try { body = JSON.parse(bodyBuf.toString('utf8')); } catch { return null; }
   if (!body || Array.isArray(body) || typeof body.model !== 'string') return null;
-  const forwarded = buildUpstreamHeaders(req, 1, upstream);
+  const forwarded = buildUpstreamHeaders(req, 1, upstream, keyInfo.attempt ?? 1, keyInfo.keyStart ?? 0);
   const headers = { accept: 'text/event-stream', 'content-type': 'application/json' };
   for (const name of ['authorization', 'api-key', 'x-api-key', 'openai-organization', 'openai-project', 'user-agent', 'originator', 'version']) {
     if (forwarded[name]) headers[name] = forwarded[name];
@@ -981,17 +1111,19 @@ const SKIP_REQUEST_HEADERS = new Set([
   'expect',
 ]);
 
-function buildUpstreamHeaders(req, bodyLen, upstream) {
+function buildUpstreamHeaders(req, bodyLen, upstream, attempt = 1, keyStart = 0) {
   const out = {};
   for (const [k, v] of Object.entries(req.headers)) {
     if (SKIP_REQUEST_HEADERS.has(k.toLowerCase())) continue;
     out[k] = Array.isArray(v) ? v.join(', ') : v;
   }
-  if (upstream?.bearerToken) {
+  const token = pickKey(upstream, attempt, keyStart);
+  if (token) {
     // Upstream-specific key: Codex only needs a placeholder bearer token to
-    // talk to this local proxy; the real credential is injected per upstream.
+    // talk to this local proxy; the real credential is injected per upstream,
+    // rotating across the pool on retries for multi-key providers.
     for (const k of Object.keys(out)) if (k.toLowerCase() === 'authorization') delete out[k];
-    out.authorization = `Bearer ${upstream.bearerToken}`;
+    out.authorization = `Bearer ${token}`;
   }
   const userAgent = String(upstream?.userAgent ?? cfg.userAgent ?? '').trim();
   if (userAgent) out['user-agent'] = userAgent;
@@ -1347,10 +1479,11 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
     while (!clientGone()) {
       attempt++;
       stats.attempts = attempt;
+      stats.keyIndex = keyIndexOf(up, attempt, stats.keyStart);
       stats.mode = up.name;
       stats.upstream = up.name;
       const target = buildTargetUrl(req.url, up);
-      const upstreamHeaders = buildUpstreamHeaders(req, bodyBuf.length, up);
+      const upstreamHeaders = buildUpstreamHeaders(req, bodyBuf.length, up, attempt, stats.keyStart);
       const tAttempt = nowMs();
       const { ac, unlink } = makeRequestAbort(ctx);
       const headerTimer = setTimeout(() => {
@@ -1405,7 +1538,7 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
 
         const turnLimit = isTurnLimitError(`${code} ${parsed.message}`);
         if (!compacted && turnLimit) {
-          const compactedBody = await compactRequestBuffer(bodyBuf, up, 'turn-limit', clientAbort.signal, req);
+          const compactedBody = await compactRequestBuffer(bodyBuf, up, 'turn-limit', clientAbort.signal, req, { attempt, keyStart: stats.keyStart });
           if (compactedBody) {
             bodyBuf = compactedBody;
             compacted = true;
@@ -1577,7 +1710,7 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
               const info = failureEventInfo(ev);
               if (info?.turnLimit && !compacted) {
                 clearTimeout(stallTimer);
-                const compactedBody = await compactRequestBuffer(bodyBuf, up, 'turn-limit', clientAbort.signal, req);
+                const compactedBody = await compactRequestBuffer(bodyBuf, up, 'turn-limit', clientAbort.signal, req, { attempt, keyStart: stats.keyStart });
                 if (compactedBody) {
                   bodyBuf = compactedBody;
                   compacted = true;
@@ -1744,7 +1877,6 @@ async function relayBuffered(ctx, req, res, bodyBuf) {
   const { stats, clientAbort, mode: up } = ctx;
   const method = req.method || 'GET';
   const target = buildTargetUrl(req.url, up);
-  const upstreamHeaders = buildUpstreamHeaders(req, bodyBuf.length, up);
   let lastErrorText = '';
   let compacted = false;
   let transientRetries = 0;
@@ -1786,9 +1918,11 @@ async function relayBuffered(ctx, req, res, bodyBuf) {
   try {
     while (!clientAbort.signal.aborted) {
       stats.attempts++;
+      stats.keyIndex = keyIndexOf(up, stats.attempts, stats.keyStart);
       stats.mode = up.name;
       stats.upstream = up.name;
       const attempt = stats.attempts;
+      const upstreamHeaders = buildUpstreamHeaders(req, bodyBuf.length, up, attempt, stats.keyStart);
       const tAttempt = nowMs();
       const { ac, unlink } = makeRequestAbort(ctx);
       const headerTimer = setTimeout(() => ac.abort(new Error(`header timeout after ${cfg.headerTimeoutMs}ms`)), cfg.headerTimeoutMs);
@@ -1874,7 +2008,7 @@ async function relayBuffered(ctx, req, res, bodyBuf) {
       const parsed = parseErrorBody(text);
       const turnLimit = isTurnLimitError(`${parsed.code} ${parsed.type} ${parsed.message}`);
       if (!compacted && turnLimit) {
-        const compactedBody = await compactRequestBuffer(bodyBuf, up, 'turn-limit', clientAbort.signal, req);
+        const compactedBody = await compactRequestBuffer(bodyBuf, up, 'turn-limit', clientAbort.signal, req, { attempt, keyStart: stats.keyStart });
         if (compactedBody) {
           bodyBuf = compactedBody;
           compacted = true;
@@ -1964,6 +2098,7 @@ function compactSummary(stats) {
     mode: stats.mode || undefined,
     upstream: stats.upstream || undefined,
     stream: stats.stream,
+    keyIndex: stats.keyIndex >= 0 ? stats.keyIndex : undefined,
     outcome: stats.outcome || 'unknown',
     attempts: stats.attempts,
     retries: stats.retries,
@@ -2389,6 +2524,8 @@ const server = http.createServer(async (req, res) => {
     stream: false,
     model: '',
     upstreamModel: '',
+    keyStart: nextKeyStart(requestMode),
+    keyIndex: -1,
     attempts: 0,
     retries: 0,
     statuses: [],
@@ -2488,7 +2625,7 @@ const server = http.createServer(async (req, res) => {
     // reference are intentionally forwarded unchanged because their history is
     // owned by the upstream service.
     if (isJson) {
-      const proactiveBody = await compactRequestBuffer(outBody, requestMode, 'proactive', clientAbort.signal, req);
+      const proactiveBody = await compactRequestBuffer(outBody, requestMode, 'proactive', clientAbort.signal, req, { attempt: 1, keyStart: stats.keyStart });
       if (proactiveBody) {
         outBody = proactiveBody;
         stats.compaction = 'proactive';

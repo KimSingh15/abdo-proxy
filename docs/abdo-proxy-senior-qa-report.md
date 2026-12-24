@@ -1,11 +1,12 @@
 # Abdo Proxy — Senior QA Report (Full Live + Unit Regression)
 
 **Date:** 2026-12-24
-**Scope:** Abdo proxy on `127.0.0.1:8789` (PID `9852`, commit pending — provider disable/enable feature), dashboard on `127.0.0.1:8788` (PID `5540`), 9Router on `127.0.0.1:20128` (PID `764`/worker `3304`). Retry relay retired (0 listeners on `20129`).
+**Scope:** Abdo proxy on `127.0.0.1:8789` (PID `8848`, provider disable/enable + multi-key pools), dashboard on `127.0.0.1:8788` (PID `10708`), 9Router on `127.0.0.1:20128`. Retry relay retired (0 listeners on `20129`).
 **Default mode:** `omniai` (upstream `https://sub.omniai.cc/v1`)
 **Config:** `maxRetries=2`, `retryBudgetMs=8000`, `rateLimitPatientMs=180000` (default, not in config), `nonRetryableErrorCodes=[service_paused, upstream_unauthorized, invalid_api_key, insufficient_quota]`, compaction `enabled/max120/min40/llmSummary=true`.
-**Modes:** 11 — `default, openminds.one, 12zx.net, xpiki, omniai, xingchiapi-gpt, keyruo, a6api666.top` + **new:** `chatflowsai.com` (with `modelAliases: gpt-6.1-sol = gpt-6.3-astra`), `inferway.ai`, `sharellm`.
-**Feature (new):** per-provider disable/enable — see §9B.
+**Modes:** 11 — `default, openminds.one, 12zx.net, xpiki, omniai, xingchiapi-gpt, keyruo, a6api666.top, chatflowsai.com, inferway.ai, sharellm`.
+**Multi-key:** `a6api666.top` runs a 7-key pool (`bearerTokens`, `keyStrategy: round-robin`) imported from its 9Router node — see §9C.
+**Features:** per-provider disable/enable (§9B); per-provider multi-key pools (§9C).
 
 ---
 
@@ -13,11 +14,11 @@
 
 | Suite | Tests | Pass | Fail |
 |-------|------:|-----:|-----:|
-| `tests/proxy.test.mjs` (unit) | 33 | 33 | 0 |
+| `tests/proxy.test.mjs` (unit) | 34 | 34 | 0 |
 | `tests/compaction.test.mjs` (unit) | 27 | 27 | 0 |
 | `tests/leak-guard.test.mjs` (unit) | 2 | 2 | 0 |
-| **Live scenarios** (this report) | 22 | 22 | 0 |
-| **Total** | **84** | **84** | **0** |
+| **Live scenarios** (this report) | 24 | 24 | 0 |
+| **Total** | **87** | **87** | **0** |
 
 **Verdict: PASS** — all positive and negative scenarios pass. One low-severity gap found (§5.1).
 
@@ -199,11 +200,33 @@
 
 ---
 
+## 9C. Multi-Key Provider Pools (2026-12-24)
+
+**Goal:** a single Abdo provider can carry several API keys (9Router models this as one `providerConnections` row per key; `a6api666.top` alone has 7), so quota and rate limits spread across them instead of bottlenecking on one credential.
+
+**Data model (backward compatible):** a mode's pool is `bearerTokens: [...]` plus optional `keyStrategy`; the legacy single `bearerToken` is just a pool of 1. Absent/empty arrays behave exactly as before — every single-key provider in the existing config kept working unchanged (10 of 11 modes are still single-key). `modeToDisk` persists `bearerTokens` only for pools of 2+; a pool reduced to one key collapses back to `bearerToken` on save.
+
+**Selection (mirrors 9Router's provider strategies), zero retry-logic changes:**
+- `round-robin` (default): each new request starts on the next key; retries walk the pool from there.
+- `round-robin-sticky` (`stickyRoundRobinLimit`, default 3): keep a key for N requests, then advance.
+- `fill-first`: always start on key 0; only failures walk forward.
+- Pools of 1 always resolve to that key, so single-key paths are byte-for-byte identical (header injection is `pickKey(mode, attempt, keyStart)` inside `buildUpstreamHeaders`, which was already called per attempt — retries rotate for free).
+- A bad key (401/403/invalid_api_key) still hard-fails that request exactly as before; round-robin simply means the *next* request starts on the next key — a dead key is bypassed one request later, with retry classification, budget and patient-tail left untouched (per the stability constraint).
+
+**Management surfaces:** `POST /__chatflowai/providers` takes `bearerTokens` (wholesale), `addKeys` + `removeKeyIndexes` (incremental — the dashboard only ever sees masked previews `····xxxx`), and `keyStrategy`/`stickyRoundRobinLimit`. `/__chatflowai/providers` reports `keyCount`, `keyMasks` and `keyStrategy`; request log summaries carry `keyIndex` (the key that served the final attempt). The dashboard renders masked key chips with × removal, an add-key field, a rotation-strategy dropdown, a "N keys" badge on multi-key cards, and a policy line showing the strategy. Config edit by the dashboard never sends legacy `bearerToken` (which would replace the pool).
+
+**Import:** `qa/import-keys.cjs` pulls every active key of a 9Router node (priority-ordered) and POSTs them through the providers API; it backs up `config.json` first and verifies `keyCount` after. `a6api666.top` was upgraded to its 7 keys this way (round-robin).
+
+**Verification:** new unit test (34th) covers pool normalization, round-robin across requests, per-retry rotation (asserting a *different* Authorization header per attempt via a mock), sticky accounting (N requests per key), fill-first pinning, dead-key self-bypass, keyIndex logging, chip add/remove persistence (multi-key ↔ single-key disk shapes), invalid-strategy 400 and secret hygiene. Live: L20/L20b (keyCount=7, 7 masks, round-robin keyIndex `1,2,3,4,5,6,0,1` over 8 requests) plus an 8-request smoke run on the real pool. 87/87 total pass. The a6api666.top upstream itself currently answers 403 `free_token_checkin_required` (its free tier needs daily check-in — the same reason it was a 401 leg before); those requests hard-fail in ~270 ms while rotation moves each new request to the next key, which is exactly the intended behavior.
+
+---
+
 ## 10. Sign-off
 
-- **PASS** — model routing, blocked/whitelist enforcement, retry + budget, hard-fail fast-path, compaction (27 unit tests), LLM summary logic, secret hygiene, local routes, the 9Router→Codex end-to-end chain, and provider disable/enable (§9B).
+- **PASS** — model routing, blocked/whitelist enforcement, retry + budget, hard-fail fast-path, compaction (27 unit tests), LLM summary logic, secret hygiene, local routes, the 9Router→Codex end-to-end chain, provider disable/enable (§9B) and multi-key pools (§9C).
 - **RESOLVED** — FINDING-1: `patientBudgetStop` now applied to `relayBuffered` (non-streaming) path; hoisted to module level; unit test added.
 - **DONE** — 9Router GPT-6 provider gap closed: `chatflowsai.com`, `inferway.ai`, `sharellm` added as Abdo modes with credentials from 9Router; nodes re-pointed through the proxy; `chatflowsai.com` leg revived via `gpt-6.1-sol → gpt-6.3-astra` alias. `apinex` excluded (anthropic-protocol incompatibility).
 - **DONE** — Provider disable/enable shipped: `enabled: false` honored at load, routing, default selection, mode switch, provider CRUD and the dashboard; disabled providers receive no traffic anywhere; verified by 1 unit test, 5 live scenarios and a live toggle cycle on the `xpiki` leg (config net-unchanged afterwards).
+- **DONE** — Multi-key pools shipped: `bearerTokens` + `keyStrategy` (`round-robin`/`round-robin-sticky`/`fill-first`) with per-request and per-retry rotation, masked key management in API + dashboard, `keyIndex` observability, and an import tool; `a6api666.top` live on its 7 imported 9Router keys. No retry/budget/patient-tail/disabling semantics changed.
 - **INFO (no-fix)** — Mid-stream `upstream_failed_event` from omniai: inherent to streaming, Codex recovers via `stream_max_retries`.
-- **EXTERNAL** — Upstream provider availability: only `omniai` healthy at test time (`xingchiapi-gpt`/`keyruo` 503, `xpiki` 502, `a6api666.top` 401, `openminds.one` paused).
+- **EXTERNAL** — Upstream provider availability: only `omniai` healthy at test time (`xingchiapi-gpt`/`keyruo` 503, `xpiki` 502, `a6api666.top` 403 free-token gate, `openminds.one` paused). During multi-key verification omniai intermittently returned 429 `gateway_concurrency_limit` (confirmed by direct probe bypassing the proxy); live scenarios L05/L06 fluctuated run-to-run because of it and pass in a clean window. Not a code defect.
