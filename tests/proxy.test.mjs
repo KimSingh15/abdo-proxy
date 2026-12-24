@@ -75,6 +75,11 @@ function startMock() {
         case '429x3-ok':
           if (n <= 3) return queueFull(res);
           return writeFullOk(res);
+        case '429x3-ok-nonstream':
+          if (n <= 3) return queueFull(res);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ id: 'resp_ns', object: 'response', status: 'completed', output_text: 'pong' }));
+          return;
         case '503-ok':
           if (n === 1) {
             res.writeHead(503, { 'Content-Type': 'application/json' });
@@ -292,6 +297,16 @@ test('429 past maxRetries keeps the stream alive via patient tail and completes'
   assert.ok(r.text.includes(': chatflowai-proxy'), 'heartbeats keep the client stream open');
   assert.equal(r.events.some((e) => e.type === 'error'), false, '429 must not end the turn with an error event');
   assert.equal(hits['429x3-ok'], 4, 'retries continue past maxRetries while within the patient window');
+  const l = lastRequestLog();
+  assert.equal(l.outcome, 'ok');
+  assert.equal(l.attempts, 4);
+});
+
+test('429 past maxRetries on NON-streaming path stays alive via patient tail and completes', async () => {
+  const r = await post('429x3-ok-nonstream', { stream: false });
+  assert.equal(r.res.status, 200);
+  assert.equal(JSON.parse(r.text).output_text, 'pong');
+  assert.equal(hits['429x3-ok-nonstream'], 4, 'buffered retries continue past maxRetries while within the patient window');
   const l = lastRequestLog();
   assert.equal(l.outcome, 'ok');
   assert.equal(l.attempts, 4);
