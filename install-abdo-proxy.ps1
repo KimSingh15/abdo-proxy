@@ -713,9 +713,27 @@ function normalizeModelList(raw) {
   return out;
 }
 
+/** Accept an array or newline/comma-separated string of API keys; dedupes (case-insensitive). */
+function normalizeTokens(raw) {
+  const arr = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(/[\n,]+/) : [];
+  const out = [];
+  const seen = new Set();
+  for (const t of arr) {
+    const v = String(t ?? '').trim();
+    if (!v) continue;
+    const k = v.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(v);
+  }
+  return out;
+}
+
+/** Multi-key rotation strategies (mirrors 9Router's provider strategies). */
+const KEY_STRATEGIES = new Set(['round-robin', 'round-robin-sticky', 'fill-first']);
+
 /** Accept an object or "from = to" lines (one per line) for modelAliases. */
-function normalizeAliases(raw) {
-  let src = raw;
+function normalizeAliases(raw) {  let src = raw;
   if (typeof raw === 'string') {
     const map = {};
     for (const line of raw.split(/\r?\n/)) {
@@ -753,6 +771,15 @@ function toUpstreamEntry(raw, fallbackName) {
   // Optional per-mode credential. When omitted, the client's Authorization
   // header is forwarded unchanged (legacy single-upstream behaviour).
   if (raw.bearerToken) out.bearerToken = String(raw.bearerToken).trim();
+  // Optional multi-key pool: several credentials for one upstream, rotated per
+  // request/attempt (see pickKey). A legacy single bearerToken is a pool of 1.
+  const tokens = normalizeTokens(raw.bearerTokens);
+  if (tokens.length) out.bearerTokens = tokens;
+  // Key rotation strategy for pools with more than one key.
+  const strategy = String(raw.keyStrategy ?? '').trim();
+  if (KEY_STRATEGIES.has(strategy)) out.keyStrategy = strategy;
+  const stickyLimit = Number(raw.stickyRoundRobinLimit);
+  if (Number.isInteger(stickyLimit) && stickyLimit > 0) out.stickyRoundRobinLimit = stickyLimit;
   if (typeof raw.userAgent === 'string' && raw.userAgent.trim()) out.userAgent = raw.userAgent.trim();
   if (typeof raw.originator === 'string' && raw.originator.trim()) out.originator = raw.originator.trim();
   if (typeof raw.version === 'string' && raw.version.trim()) out.version = raw.version.trim();
@@ -771,6 +798,9 @@ function toUpstreamEntry(raw, fallbackName) {
   if (blocked.length) out.blockedModels = blocked;
   const allowed = normalizeModelList(raw.allowedModels);
   if (allowed.length) out.allowedModels = allowed;
+  // Optional provider-level kill switch: a disabled provider stays in config
+  // (key, whitelist and stats intact) but is used nowhere until re-enabled.
+  if (raw.enabled === false) out.enabled = false;
   return out;
 }
 
@@ -848,11 +878,21 @@ function loadConfig() {
     if (names.has(u.name)) throw new Error(`duplicate mode name "${u.name}"`);
     names.add(u.name);
   }
+  // Resolve each mode's key pool: bearerTokens wins; else the legacy single
+  // bearerToken becomes a 1-key pool; else keyless (client header forwarded).
+  for (const u of list) {
+    u.bearerTokens = u.bearerTokens?.length ? u.bearerTokens : normalizeTokens(u.bearerToken ? [u.bearerToken] : []);
+    u.bearerToken = u.bearerTokens[0] || '';
+  }
   cfg.upstreams = list;
   const wanted = String(env.CHATFLOWAI_DEFAULT_MODE || env.CHATFLOWAI_ACTIVE_UPSTREAM || cfg.defaultMode || cfg.activeUpstream || '').trim();
-  const firstActive = names.has(wanted) ? wanted : list[0].name;
-  if (wanted && !names.has(wanted)) {
+  const wantedEntry = names.has(wanted) ? list.find((u) => u.name === wanted) : null;
+  const firstEntry = isEnabled(wantedEntry) ? wantedEntry : (list.find(isEnabled) || list[0]);
+  const firstActive = firstEntry.name;
+  if (wanted && !wantedEntry) {
     console.error(`chatflowai-proxy: default mode "${wanted}" not found; using "${firstActive}"`);
+  } else if (wanted && !isEnabled(wantedEntry)) {
+    console.error(`chatflowai-proxy: default mode "${wanted}" is disabled; using "${firstActive}"`);
   }
   cfg.activeUpstream = firstActive;
   cfg.upstream = list.find((u) => u.name === firstActive).baseUrl;
@@ -870,6 +910,70 @@ let defaultModeName = cfg.activeUpstream;
 
 function getMode(name) {
   return cfg.upstreams.find((u) => u.name === name) || null;
+}
+
+// A provider is disabled only by an explicit `enabled: false`; absent = enabled.
+function isEnabled(mode) {
+  return !!mode && mode.enabled !== false;
+}
+
+// ---------------------------------------------------------------------------
+// Multi-key rotation. Pools of 1 (or 0) always resolve to that single key, so
+// single-key providers behave byte-for-byte as before. Rotation state is a
+// module-level pointer per mode name; stale pointers are harmless (indices are
+// taken modulo the pool size).
+// ---------------------------------------------------------------------------
+const keyStartPtr = new Map(); // mode name -> { idx, stickyLeft }
+
+function modeKeyCount(mode) {
+  return mode?.bearerTokens?.length || 0;
+}
+
+/**
+ * Start index for a new request, per the mode's strategy:
+ * - round-robin: advance the pointer every request (spreads quota usage)
+ * - round-robin-sticky: advance every stickyRoundRobinLimit requests
+ * - fill-first: never advance (always key 0; retries still walk the pool)
+ */
+function nextKeyStart(mode) {
+  const n = modeKeyCount(mode);
+  if (n <= 1) return 0;
+  if (!mode.keyStrategy || mode.keyStrategy === 'round-robin') {
+    const st = keyStartPtr.get(mode.name) || { idx: 0 };
+    const cur = st.idx;
+    st.idx = (st.idx + 1) % n;
+    keyStartPtr.set(mode.name, st);
+    return cur;
+  }
+  if (mode.keyStrategy === 'round-robin-sticky') {
+    const limit = Math.max(1, mode.stickyRoundRobinLimit || 3);
+    // Stay on the current key for `limit` requests, then advance. A fresh
+    // state starts on key 0, so a limit of 1 degrades to plain round-robin.
+    const st = keyStartPtr.get(mode.name) || { idx: 0, served: 0 };
+    if (st.served < limit) {
+      st.served++;
+      keyStartPtr.set(mode.name, st);
+      return st.idx;
+    }
+    st.idx = (st.idx + 1) % n;
+    st.served = 1;
+    keyStartPtr.set(mode.name, st);
+    return st.idx;
+  }
+  return 0; // fill-first
+}
+
+/** Index of the key an attempt uses (attempts walk the pool from keyStart). */
+function keyIndexOf(mode, attempt, keyStart) {
+  const n = modeKeyCount(mode);
+  return n > 0 ? (keyStart + Math.max(1, attempt) - 1) % n : -1;
+}
+
+/** The credential for a given attempt; '' when the mode is keyless. */
+function pickKey(mode, attempt, keyStart) {
+  const n = modeKeyCount(mode);
+  if (!n) return '';
+  return mode.bearerTokens[keyIndexOf(mode, attempt, keyStart)];
 }
 
 // ---------------------------------------------------------------------------
@@ -1070,8 +1174,13 @@ function isAllowedRequestHost(req) {
   return !!host && (host === bound || host === '127.0.0.1' || host === 'localhost' || host === '::1');
 }
 
+// Default mode for new /v1/* requests. A disabled default is skipped in favour
+// of the first enabled provider; null means every provider is disabled and
+// /v1/* requests are answered with 503 until one is re-enabled.
 function defaultMode() {
-  return getMode(defaultModeName) || cfg.upstreams[0];
+  const named = getMode(defaultModeName);
+  if (isEnabled(named)) return named;
+  return cfg.upstreams.find(isEnabled) || null;
 }
 
 // Effective deny-list for a provider = global deny-list + provider's own list.
@@ -1147,14 +1256,21 @@ function publicModeInfo() {
     userAgent: u.userAgent || cfg.userAgent,
     originator: u.originator || cfg.originator,
     version: u.version || cfg.version,
-    hasToken: !!u.bearerToken,
-    active: u.name === active.name,
+    hasToken: modeKeyCount(u) > 0,
+    keyCount: modeKeyCount(u),
+    // Masked previews (last 4 chars only, like 9Router's key rows) so the
+    // dashboard can list and manage keys without ever exposing them.
+    keyMasks: modeKeyCount(u) ? u.bearerTokens.map((k) => '····' + k.slice(-4)) : null,
+    keyStrategy: modeKeyCount(u) > 1 ? (KEY_STRATEGIES.has(u.keyStrategy) ? u.keyStrategy : 'round-robin') : null,
+    stickyRoundRobinLimit: modeKeyCount(u) > 1 ? (Number.isInteger(u.stickyRoundRobinLimit) ? u.stickyRoundRobinLimit : 3) : null,
+    enabled: isEnabled(u),
+    active: !!active && u.name === active.name,
   }));
   return {
-    mode: active.name,
-    model: active.model || null,
-    activeUpstream: active.name,
-    upstream: active.baseUrl,
+    mode: active ? active.name : null,
+    model: active ? (active.model || null) : null,
+    activeUpstream: active ? active.name : null,
+    upstream: active ? active.baseUrl : null,
     globalBlockedModels: [...(cfg.globalBlockedModels || [])],
     compaction: Object.fromEntries(Object.keys(DEFAULTS.compaction).map(key => [key, cfg.compaction[key]])),
     modes,
@@ -1173,7 +1289,14 @@ function providerValidationError(message) {
 
 function modeToDisk(u) {
   const out = { name: u.name, baseUrl: u.baseUrl };
-  if (u.bearerToken) out.bearerToken = u.bearerToken;
+  if (u.bearerTokens?.length > 1) {
+    // Multi-key pool: persisted as bearerTokens (never also as bearerToken).
+    out.bearerTokens = [...u.bearerTokens];
+    if (KEY_STRATEGIES.has(u.keyStrategy)) out.keyStrategy = u.keyStrategy;
+    if (Number.isInteger(u.stickyRoundRobinLimit) && u.stickyRoundRobinLimit > 0) out.stickyRoundRobinLimit = u.stickyRoundRobinLimit;
+  } else if (u.bearerToken) {
+    out.bearerToken = u.bearerToken;
+  }
   if (u.userAgent) out.userAgent = u.userAgent;
   if (u.originator) out.originator = u.originator;
   if (u.version) out.version = u.version;
@@ -1181,6 +1304,7 @@ function modeToDisk(u) {
   if (u.modelAliases && Object.keys(u.modelAliases).length) out.modelAliases = { ...u.modelAliases };
   if (u.blockedModels?.length) out.blockedModels = [...u.blockedModels];
   if (u.allowedModels?.length) out.allowedModels = [...u.allowedModels];
+  if (u.enabled === false) out.enabled = false;
   return out;
 }
 
@@ -1203,11 +1327,36 @@ function buildModeFromApi(raw, existing) {
   }
   const next = { name, baseUrl: rawBase.replace(/\/+$/, '') };
 
-  let token = existing?.bearerToken || '';
-  if (raw.clearBearerToken === true) token = '';
+  // Key pool. Legacy single bearerToken/apiKey input replaces the pool with one
+  // key; bearerTokens replaces it wholesale; addKeys/removeKeyIndexes edit an
+  // existing pool in place (the dashboard only ever sees masked previews, so it
+  // cannot send full keys back).
+  let pool = modeKeyCount(existing) ? [...existing.bearerTokens] : [];
+  if (raw.clearBearerToken === true) pool = [];
+  if (Array.isArray(raw.removeKeyIndexes)) {
+    const drop = new Set(raw.removeKeyIndexes.map(Number).filter((i) => Number.isInteger(i) && i >= 0 && i < pool.length));
+    pool = pool.filter((_, i) => !drop.has(i));
+  }
+  if (Array.isArray(raw.addKeys)) {
+    for (const k of raw.addKeys) {
+      const v = String(k ?? '').trim();
+      if (v && !pool.some((p) => p.toLowerCase() === v.toLowerCase())) pool.push(v);
+    }
+  }
+  if (has('bearerTokens')) pool = normalizeTokens(raw.bearerTokens);
   const tokenInput = has('bearerToken') ? raw.bearerToken : raw.apiKey;
-  if (typeof tokenInput === 'string' && tokenInput.trim()) token = tokenInput.trim();
-  if (token) next.bearerToken = token;
+  if (typeof tokenInput === 'string' && tokenInput.trim()) pool = [tokenInput.trim()];
+  // Resolve the runtime pool (empty = keyless, client header is forwarded).
+  next.bearerTokens = pool;
+  next.bearerToken = pool[0] || '';
+  // Rotation strategy is only meaningful for multi-key pools.
+  if (has('keyStrategy')) {
+    const s = String(raw.keyStrategy ?? '').trim();
+    if (s && !KEY_STRATEGIES.has(s)) throw providerValidationError(`keyStrategy must be one of: ${[...KEY_STRATEGIES].join(', ')}`);
+    if (s) next.keyStrategy = s;
+  }
+  const stickyLimit = has('stickyRoundRobinLimit') ? Number(raw.stickyRoundRobinLimit) : existing?.stickyRoundRobinLimit;
+  if (Number.isInteger(stickyLimit) && stickyLimit > 0) next.stickyRoundRobinLimit = stickyLimit;
 
   const model = has('model') ? String(raw.model ?? '').trim() : existing?.model || '';
   if (model) next.model = model;
@@ -1225,6 +1374,10 @@ function buildModeFromApi(raw, existing) {
 
   const allowed = normalizeModelList(has('allowedModels') ? raw.allowedModels : existing?.allowedModels);
   if (allowed.length) next.allowedModels = allowed;
+
+  // Provider-level kill switch: explicit body value wins, then existing state,
+  // then enabled by default (absent = enabled, same as config.json).
+  next.enabled = has('enabled') ? raw.enabled !== false : (existing ? isEnabled(existing) : true);
 
   const effectiveBlocked = normalizeModelList([...(cfg.globalBlockedModels || []), ...(next.blockedModels || [])]);
   for (const m of next.allowedModels || []) {
@@ -1471,12 +1624,12 @@ function isTurnLimitError(text) {
   return /session_turn_limit_exceeded|\b\d+\s*model\s*turns\b|\d+\s*轮|(?:session|会话)[^\r\n]{0,40}达到上限/i.test(String(text || ''));
 }
 
-async function compactRequestBuffer(bodyBuf, upstream, reason, signal, req) {
+async function compactRequestBuffer(bodyBuf, upstream, reason, signal, req, keyInfo = {}) {
   if (!cfg.compaction.enabled || req.method !== 'POST' || !/^\/v1\/(responses|chat\/completions)(?:\?|$)/.test(req.url)) return null;
   let body;
   try { body = JSON.parse(bodyBuf.toString('utf8')); } catch { return null; }
   if (!body || Array.isArray(body) || typeof body.model !== 'string') return null;
-  const forwarded = buildUpstreamHeaders(req, 1, upstream);
+  const forwarded = buildUpstreamHeaders(req, 1, upstream, keyInfo.attempt ?? 1, keyInfo.keyStart ?? 0);
   const headers = { accept: 'text/event-stream', 'content-type': 'application/json' };
   for (const name of ['authorization', 'api-key', 'x-api-key', 'openai-organization', 'openai-project', 'user-agent', 'originator', 'version']) {
     if (forwarded[name]) headers[name] = forwarded[name];
@@ -1510,17 +1663,19 @@ const SKIP_REQUEST_HEADERS = new Set([
   'expect',
 ]);
 
-function buildUpstreamHeaders(req, bodyLen, upstream) {
+function buildUpstreamHeaders(req, bodyLen, upstream, attempt = 1, keyStart = 0) {
   const out = {};
   for (const [k, v] of Object.entries(req.headers)) {
     if (SKIP_REQUEST_HEADERS.has(k.toLowerCase())) continue;
     out[k] = Array.isArray(v) ? v.join(', ') : v;
   }
-  if (upstream?.bearerToken) {
+  const token = pickKey(upstream, attempt, keyStart);
+  if (token) {
     // Upstream-specific key: Codex only needs a placeholder bearer token to
-    // talk to this local proxy; the real credential is injected per upstream.
+    // talk to this local proxy; the real credential is injected per upstream,
+    // rotating across the pool on retries for multi-key providers.
     for (const k of Object.keys(out)) if (k.toLowerCase() === 'authorization') delete out[k];
-    out.authorization = `Bearer ${upstream.bearerToken}`;
+    out.authorization = `Bearer ${token}`;
   }
   const userAgent = String(upstream?.userAgent ?? cfg.userAgent ?? '').trim();
   if (userAgent) out['user-agent'] = userAgent;
@@ -1876,10 +2031,11 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
     while (!clientGone()) {
       attempt++;
       stats.attempts = attempt;
+      stats.keyIndex = keyIndexOf(up, attempt, stats.keyStart);
       stats.mode = up.name;
       stats.upstream = up.name;
       const target = buildTargetUrl(req.url, up);
-      const upstreamHeaders = buildUpstreamHeaders(req, bodyBuf.length, up);
+      const upstreamHeaders = buildUpstreamHeaders(req, bodyBuf.length, up, attempt, stats.keyStart);
       const tAttempt = nowMs();
       const { ac, unlink } = makeRequestAbort(ctx);
       const headerTimer = setTimeout(() => {
@@ -1934,7 +2090,7 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
 
         const turnLimit = isTurnLimitError(`${code} ${parsed.message}`);
         if (!compacted && turnLimit) {
-          const compactedBody = await compactRequestBuffer(bodyBuf, up, 'turn-limit', clientAbort.signal, req);
+          const compactedBody = await compactRequestBuffer(bodyBuf, up, 'turn-limit', clientAbort.signal, req, { attempt, keyStart: stats.keyStart });
           if (compactedBody) {
             bodyBuf = compactedBody;
             compacted = true;
@@ -2106,7 +2262,7 @@ async function relayStreaming(ctx, req, res, bodyBuf) {
               const info = failureEventInfo(ev);
               if (info?.turnLimit && !compacted) {
                 clearTimeout(stallTimer);
-                const compactedBody = await compactRequestBuffer(bodyBuf, up, 'turn-limit', clientAbort.signal, req);
+                const compactedBody = await compactRequestBuffer(bodyBuf, up, 'turn-limit', clientAbort.signal, req, { attempt, keyStart: stats.keyStart });
                 if (compactedBody) {
                   bodyBuf = compactedBody;
                   compacted = true;
@@ -2273,7 +2429,6 @@ async function relayBuffered(ctx, req, res, bodyBuf) {
   const { stats, clientAbort, mode: up } = ctx;
   const method = req.method || 'GET';
   const target = buildTargetUrl(req.url, up);
-  const upstreamHeaders = buildUpstreamHeaders(req, bodyBuf.length, up);
   let lastErrorText = '';
   let compacted = false;
   let transientRetries = 0;
@@ -2315,9 +2470,11 @@ async function relayBuffered(ctx, req, res, bodyBuf) {
   try {
     while (!clientAbort.signal.aborted) {
       stats.attempts++;
+      stats.keyIndex = keyIndexOf(up, stats.attempts, stats.keyStart);
       stats.mode = up.name;
       stats.upstream = up.name;
       const attempt = stats.attempts;
+      const upstreamHeaders = buildUpstreamHeaders(req, bodyBuf.length, up, attempt, stats.keyStart);
       const tAttempt = nowMs();
       const { ac, unlink } = makeRequestAbort(ctx);
       const headerTimer = setTimeout(() => ac.abort(new Error(`header timeout after ${cfg.headerTimeoutMs}ms`)), cfg.headerTimeoutMs);
@@ -2403,7 +2560,7 @@ async function relayBuffered(ctx, req, res, bodyBuf) {
       const parsed = parseErrorBody(text);
       const turnLimit = isTurnLimitError(`${parsed.code} ${parsed.type} ${parsed.message}`);
       if (!compacted && turnLimit) {
-        const compactedBody = await compactRequestBuffer(bodyBuf, up, 'turn-limit', clientAbort.signal, req);
+        const compactedBody = await compactRequestBuffer(bodyBuf, up, 'turn-limit', clientAbort.signal, req, { attempt, keyStart: stats.keyStart });
         if (compactedBody) {
           bodyBuf = compactedBody;
           compacted = true;
@@ -2493,6 +2650,7 @@ function compactSummary(stats) {
     mode: stats.mode || undefined,
     upstream: stats.upstream || undefined,
     stream: stats.stream,
+    keyIndex: stats.keyIndex >= 0 ? stats.keyIndex : undefined,
     outcome: stats.outcome || 'unknown',
     attempts: stats.attempts,
     retries: stats.retries,
@@ -2697,6 +2855,10 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 400, { ok: false, error: 'unknown mode', modes: cfg.upstreams.map((u) => u.name) });
       return;
     }
+    if (!isEnabled(target)) {
+      sendJson(res, 400, { ok: false, error: `provider "${name}" is disabled; enable it before switching`, modes: cfg.upstreams.filter(isEnabled).map((u) => u.name) });
+      return;
+    }
     const from = defaultModeName;
     const prevDefault = defaultModeName;
     const prevUpstream = cfg.upstream;
@@ -2758,13 +2920,23 @@ const server = http.createServer(async (req, res) => {
         }
         throw e;
       }
+      if (parsed?.setActive === true && next.enabled === false) {
+        sendJson(res, 400, { ok: false, error: `provider "${next.name}" is disabled; enable it before setting it active` });
+        return;
+      }
       const prevUpstreams = cfg.upstreams;
       const prevDefault = defaultModeName;
       const prevUpstream = cfg.upstream;
       const idx = prevUpstreams.findIndex((u) => u.name === next.name);
       cfg.upstreams = idx >= 0 ? prevUpstreams.map((u, i) => (i === idx ? next : u)) : [...prevUpstreams, next];
-      const makeActive = parsed?.setActive === true || !getMode(defaultModeName);
-      if (makeActive) {
+      if (next.name === defaultModeName && !isEnabled(next)) {
+        // Disabling the active provider: hand new /v1 traffic to the next
+        // enabled provider (same rule as delete). None left -> defaultMode()
+        // returns null and /v1 answers 503 until a provider is re-enabled.
+        const fallback = cfg.upstreams.find((u) => u.name !== next.name && isEnabled(u));
+        defaultModeName = (fallback || next).name;
+        cfg.upstream = (fallback || next).baseUrl;
+      } else if (next.enabled !== false && (parsed?.setActive === true || !isEnabled(getMode(defaultModeName)))) {
         defaultModeName = next.name;
         cfg.upstream = next.baseUrl;
       } else if (next.name === defaultModeName) {
@@ -2780,10 +2952,11 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 500, { ok: false, error: 'could not persist provider config: ' + String(e?.message || e) });
         return;
       }
-      if (makeActive && prevDefault !== next.name) {
-        logEvent({ event: 'mode_switch', from: prevDefault, to: next.name, by: 'provider-api' });
+      if (prevDefault !== defaultModeName) {
+        const by = next.name === prevDefault && next.enabled === false ? 'provider-disable' : 'provider-api';
+        logEvent({ event: 'mode_switch', from: prevDefault, to: defaultModeName, by });
       }
-      logEvent({ event: existing ? 'provider_updated' : 'provider_added', name: next.name, active: defaultModeName === next.name });
+      logEvent({ event: existing ? 'provider_updated' : 'provider_added', name: next.name, active: defaultModeName === next.name, enabled: next.enabled !== false });
       const info = publicModeInfo();
       sendJson(res, 200, { ok: true, created: !existing, provider: info.modes.find((m) => m.name === next.name) || null, ...info });
       return;
@@ -2809,8 +2982,9 @@ const server = http.createServer(async (req, res) => {
       const prevUpstream = cfg.upstream;
       cfg.upstreams = prevUpstreams.filter((u) => u.name !== providerName);
       if (defaultModeName === providerName) {
-        defaultModeName = cfg.upstreams[0].name;
-        cfg.upstream = cfg.upstreams[0].baseUrl;
+        const fallback = cfg.upstreams.find(isEnabled) || cfg.upstreams[0];
+        defaultModeName = fallback.name;
+        cfg.upstream = fallback.baseUrl;
       }
       try {
         persistRuntimeConfig();
@@ -2864,9 +3038,32 @@ const server = http.createServer(async (req, res) => {
       });
       return;
     }
+    if (!isEnabled(found)) {
+      sendJson(res, 403, {
+        error: {
+          message: `proxy mode "${modeName}" is disabled`,
+          type: 'provider_disabled',
+          available: cfg.upstreams.filter(isEnabled).map((u) => u.name),
+        },
+      });
+      return;
+    }
     requestMode = found;
     routeUrl = modeMatch[2] + (modeMatch[3] || '');
     req.url = routeUrl;
+  }
+
+  // Every provider disabled (config-level state): refuse rather than silently
+  // routing to a disabled provider. The dashboard stays usable to re-enable one.
+  if (!requestMode) {
+    sendJson(res, 503, {
+      error: {
+        message: 'all proxy providers are disabled',
+        type: 'all_providers_disabled',
+        providers: cfg.upstreams.map((u) => ({ name: u.name, enabled: isEnabled(u) })),
+      },
+    });
+    return;
   }
 
   const stats = {
@@ -2879,6 +3076,8 @@ const server = http.createServer(async (req, res) => {
     stream: false,
     model: '',
     upstreamModel: '',
+    keyStart: nextKeyStart(requestMode),
+    keyIndex: -1,
     attempts: 0,
     retries: 0,
     statuses: [],
@@ -2978,7 +3177,7 @@ const server = http.createServer(async (req, res) => {
     // reference are intentionally forwarded unchanged because their history is
     // owned by the upstream service.
     if (isJson) {
-      const proactiveBody = await compactRequestBuffer(outBody, requestMode, 'proactive', clientAbort.signal, req);
+      const proactiveBody = await compactRequestBuffer(outBody, requestMode, 'proactive', clientAbort.signal, req, { attempt: 1, keyStart: stats.keyStart });
       if (proactiveBody) {
         outBody = proactiveBody;
         stats.compaction = 'proactive';
@@ -3845,7 +4044,7 @@ function unsupportedContentTool(part) {
 }
 
 function hasUnrecognizedToolStructure(item) {
-  return item?.type != null && !['message', 'reasoning'].includes(item.type) && !toolKinds.has(item.type) ||
+  return item?.type != null && !['message', 'reasoning', 'agent_message', 'additional_tools'].includes(item.type) && !toolKinds.has(item.type) ||
     item?.function_call != null || item?.role === 'function' || // Legacy Chat calls have no IDs.
     item?.tool_calls != null && !Array.isArray(item.tool_calls) ||
     Array.isArray(item?.content) && item.content.some(unsupportedContentTool);
@@ -3996,7 +4195,7 @@ export function compactionPlan(body, limit, options = {}) {
   const protectedIndices = new Set([input.length - 1, users.at(-1)]);
   if (options.preserveFirstUserTurn !== false) protectedIndices.add(users[0]);
   input.forEach((item, index) => {
-    if (['system', 'developer'].includes(item?.role) || options.preserveItems?.has(item) ||
+    if (['system', 'developer'].includes(item?.role) || item?.type === 'additional_tools' || options.preserveItems?.has(item) ||
         options.generatedSummaries?.has(item) || isGeneratedSummary(item) ||
         preferredUsers.has(index) && toolRefs(item).length > 0) protectedIndices.add(index);
   });
@@ -4604,6 +4803,7 @@ $dashboardHtmlContent = @'
   .mode-card.selected { border-color: rgba(76, 201, 240, 0.72); background: linear-gradient(180deg, rgba(76, 201, 240, 0.12), rgba(9, 15, 25, 0.92)); }
   .mode-card.is-active { border-color: rgba(61, 220, 151, 0.36); box-shadow: inset 0 1px 0 rgba(61, 220, 151, 0.22), 0 14px 28px -26px rgba(61, 220, 151, 0.55); }
   .mode-card.is-active.selected { border-color: rgba(76, 201, 240, 0.72); }
+  .mode-card.is-disabled { opacity: .62; }
   .mode-card-top { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
   .mode-filter-btn { display: inline-flex; align-items: center; gap: 6px; border: 0; background: transparent; padding: 0; margin: 0; color: var(--text); cursor: pointer; font-family: var(--mono); }
   .mode-filter-btn:hover .mode-name { color: var(--cyan); }
@@ -4612,6 +4812,14 @@ $dashboardHtmlContent = @'
   .mode-badge { font-size: 10px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.06em; padding: 1px 7px; border-radius: 99px; border: 1px solid var(--line-2); color: var(--muted); }
   .mode-badge.def { color: var(--mint); border-color: rgba(61, 220, 151, 0.35); background: var(--mint-dim); }
   .mode-badge.hot { color: var(--amber); border-color: rgba(245, 185, 66, 0.4); background: var(--amber-dim); }
+  .mode-badge.off { color: #f0d9a8; border-color: rgba(245, 185, 66, 0.45); background: var(--amber-dim); }
+  .mode-badge.keys { color: #7dd3fc; border-color: rgba(56, 189, 248, 0.35); background: rgba(56, 189, 248, 0.1); }
+  .key-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .key-chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 4px 2px 9px; border-radius: 99px; border: 1px solid rgba(56, 189, 248, 0.3); background: rgba(56, 189, 248, 0.07); color: var(--muted); font-family: var(--mono); font-size: 11px; }
+  .key-chip-x { border: 0; background: transparent; color: var(--faint); font-size: 13px; line-height: 1; padding: 0 4px; cursor: pointer; border-radius: 50%; }
+  .key-chip-x:hover { color: #ff9d9d; }
+  .key-strategy { display: grid; grid-template-columns: 1fr 170px; gap: 10px; align-items: start; }
+  .key-strategy select, .key-strategy input { width: 100%; box-sizing: border-box; }
   .mode-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .mode-policy { display: flex; flex-direction: column; gap: 3px; margin-top: 2px; padding: 7px 9px; border-radius: 9px; border: 1px solid rgba(148, 163, 184, 0.1); background: rgba(4, 8, 14, 0.32); }
   .policy-line { display: grid; grid-template-columns: 78px minmax(0, 1fr); gap: 8px; align-items: baseline; }
@@ -4631,6 +4839,8 @@ $dashboardHtmlContent = @'
   .mini-btn:hover { color: var(--text); border-color: rgba(76, 201, 240, 0.45); background: rgba(76, 201, 240, 0.07); }
   .mini-btn.use { color: var(--mint); border-color: rgba(61, 220, 151, 0.3); background: rgba(61, 220, 151, 0.06); }
   .mini-btn.use:hover { color: #c8ffe8; border-color: rgba(61, 220, 151, 0.65); background: rgba(61, 220, 151, 0.14); }
+  .mini-btn.warn { color: #f0d9a8; border-color: rgba(245, 185, 66, 0.35); background: rgba(245, 185, 66, 0.06); }
+  .mini-btn.warn:hover { color: #ffedc9; border-color: rgba(245, 185, 66, 0.65); background: rgba(245, 185, 66, 0.14); }
   .mini-btn:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
   .mode-tag { display: inline-block; padding: 0 6px; border-radius: 5px; font-family: var(--mono); font-size: 10.5px; font-weight: 600; color: #7dd3fc; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.25); }
 
@@ -5219,14 +5429,29 @@ $dashboardHtmlContent = @'
           <span class="field-hint">OpenAI-compatible base URL ending in <code>/v1</code>.</span>
         </label>
       </div>
-      <label class="field">
-        <span class="field-label">API key <em id="pfTokenOptional">optional for keyless local upstreams</em></span>
+      <div class="field">
+        <span class="field-label">API keys <em id="pfTokenOptional">optional for keyless local upstreams</em></span>
+        <div id="pfKeyChips" class="key-chips" hidden></div>
         <div class="secret-wrap">
           <input id="pfToken" type="password" placeholder="sk-..." autocomplete="new-password" spellcheck="false">
           <button id="pfTokenToggle" class="secret-toggle" type="button">Show</button>
         </div>
         <span class="field-hint" id="pfTokenHint">Stored only in your local config.json. The dashboard never displays a saved key again.</span>
-      </label>
+        <div class="key-strategy" id="pfStrategyRow" hidden>
+          <label class="field">
+            <span class="field-label">Key rotation</span>
+            <select id="pfKeyStrategy">
+              <option value="round-robin">round-robin — each request starts on the next key</option>
+              <option value="round-robin-sticky">round-robin-sticky — keep a key for N requests</option>
+              <option value="fill-first">fill-first — always start on the first key</option>
+            </select>
+          </label>
+          <label class="field" id="pfStickyWrap" hidden>
+            <span class="field-label">Requests per key</span>
+            <input id="pfStickyLimit" type="number" min="1" step="1" value="3">
+          </label>
+        </div>
+      </div>
       <div class="form-row-2">
         <label class="field">
           <span class="field-label">User-Agent <em>optional</em></span>
@@ -5269,6 +5494,10 @@ $dashboardHtmlContent = @'
         </label>
       </div>
       <div class="form-note" id="pfGlobalNote"></div>
+      <label class="check-row" id="pfEnabledRow">
+        <input id="pfEnabled" type="checkbox">
+        <span id="pfEnabledText">Provider enabled — serves /v1 and /m/&lt;name&gt;/v1 traffic. Uncheck to disable it everywhere until re-enabled.</span>
+      </label>
       <label class="check-row" id="pfSetActiveRow">
         <input id="pfSetActive" type="checkbox">
         <span id="pfSetActiveText">Make this the active provider for new <code>/v1</code> requests</span>
@@ -5362,7 +5591,7 @@ $dashboardHtmlContent = @'
   };
   let pollTimer = null;
   let toastTimer = null;
-  const providerModalState = { editing: null, saving: false };
+  const providerModalState = { editing: null, saving: false, keys: [], removed: [] };
   let lastProviderFocus = null;
   const settingsState = { info: null, loading: false, busy: false, pendingStartup: null };
   let lastSettingsFocus = null;
@@ -5705,7 +5934,8 @@ $dashboardHtmlContent = @'
       const pm = proxyModes.find((p) => p.name === m.name) || null;
       const canManage = online && !!pm;
       const isDefault = pm ? !!pm.active : !!m.isDefault;
-      const card = el('article', 'mode-card' + (state.modeFilter === m.name ? ' selected' : '') + (isDefault ? ' is-active' : ''));
+      const isDisabled = !!(pm && pm.enabled === false);
+      const card = el('article', 'mode-card' + (state.modeFilter === m.name ? ' selected' : '') + (isDefault ? ' is-active' : '') + (isDisabled ? ' is-disabled' : ''));
       const top = el('div', 'mode-card-top');
       const filterBtn = el('button', 'mode-filter-btn');
       filterBtn.type = 'button';
@@ -5719,8 +5949,12 @@ $dashboardHtmlContent = @'
       });
       top.append(filterBtn);
       if (isDefault) top.append(el('span', 'mode-badge def', 'active'));
+      if (isDisabled) top.append(el('span', 'mode-badge off', 'disabled'));
+      if (pm && (pm.keyCount || 0) > 1) top.append(el('span', 'mode-badge keys', pm.keyCount + ' keys'));
       if (m.active > 0) top.append(el('span', 'mode-badge hot', m.active + ' retrying'));
       card.append(top);
+
+      if (isDisabled) card.append(el('div', 'mode-meta', 'disabled — not used anywhere until re-enabled'));
 
       const baseUrl = (pm && pm.baseUrl) || m.baseUrl || '—';
       const fixedModel = pm ? pm.model : m.model;
@@ -5739,6 +5973,11 @@ $dashboardHtmlContent = @'
         policyBox.append(line);
       };
       if (pm) {
+        if ((pm.keyCount || 0) > 1) {
+          const strat = pm.keyStrategy || 'round-robin';
+          const desc = strat === 'round-robin-sticky' ? 'round-robin-sticky · ' + (pm.stickyRoundRobinLimit || 3) + '/key' : strat;
+          addPolicyLine('keys', pm.keyCount + ' · ' + desc, '', 'Multiple API keys rotate across requests (' + desc + '). Managed in the provider editor.');
+        }
         const allowed = Array.isArray(pm.allowedModels) ? pm.allowedModels : [];
         if (allowed.length) addPolicyLine('whitelist', allowed.join(', '), 'allow', 'Only these requested models are accepted: ' + allowed.join(', '));
         else addPolicyLine('whitelist', 'all models except blocked', 'pass', 'No whitelist configured on this provider');
@@ -5767,7 +6006,14 @@ $dashboardHtmlContent = @'
       card.append(stats);
 
       const actions = el('div', 'mode-actions');
-      if (isDefault) {
+      if (isDisabled) {
+        const enableBtn = el('button', 'mini-btn use', 'Enable');
+        enableBtn.type = 'button';
+        enableBtn.disabled = !canManage;
+        enableBtn.title = canManage ? 'Re-enable ' + m.name + ' for proxy traffic' : 'Proxy offline';
+        enableBtn.addEventListener('click', () => toggleProviderEnabled(m.name, true, enableBtn));
+        actions.append(enableBtn);
+      } else if (isDefault) {
         actions.append(el('span', 'active-status', 'Serving new /v1 requests'));
       } else {
         const useBtn = el('button', 'mini-btn use', 'Set active');
@@ -5781,9 +6027,17 @@ $dashboardHtmlContent = @'
       const editBtn = el('button', 'mini-btn', 'Edit');
       editBtn.type = 'button';
       editBtn.disabled = !canManage;
-      editBtn.title = canManage ? 'Edit ' + m.name + ': API key, whitelist, blocked list and aliases' : 'Proxy offline';
+      editBtn.title = canManage ? 'Edit ' + m.name + ': API keys, whitelist, blocked list and aliases' : 'Proxy offline';
       editBtn.addEventListener('click', () => openProviderModal(m.name));
       actions.append(editBtn);
+      if (!isDisabled) {
+        const disBtn = el('button', 'mini-btn warn', 'Disable');
+        disBtn.type = 'button';
+        disBtn.disabled = !canManage;
+        disBtn.title = canManage ? 'Stop all proxy traffic from using ' + m.name + ' — explicit /m/' + m.name + '/v1 calls are rejected with 403; in-flight requests are not affected' : 'Proxy offline';
+        disBtn.addEventListener('click', () => toggleProviderEnabled(m.name, false, disBtn));
+        actions.append(disBtn);
+      }
       card.append(actions);
       host.append(card);
     }
@@ -6172,6 +6426,23 @@ $dashboardHtmlContent = @'
       ? 'Global deny-list applied to every provider: ' + g.join(', ') + '. It is combined with the extra blocked models above. Change top-level blockedModels in config.json to adjust the global list.'
       : 'Global deny-list is empty. Only the provider whitelist and extra blocked models above apply.';
   }
+  function renderKeyChips() {
+    const host = $('pfKeyChips');
+    host.innerHTML = '';
+    const st = providerModalState;
+    const chips = st.keys.filter((k) => !st.removed.includes(k.idx));
+    host.hidden = !chips.length;
+    for (const c of chips) {
+      const chip = el('span', 'key-chip', c.mask);
+      const x = el('button', 'key-chip-x', '×');
+      x.type = 'button';
+      x.title = 'Remove this key from the provider';
+      x.setAttribute('aria-label', 'Remove key ' + c.mask);
+      x.addEventListener('click', () => { st.removed.push(c.idx); renderKeyChips(); });
+      chip.append(x);
+      host.append(chip);
+    }
+  }
   function openProviderModal(name) {
     const d = state.data;
     const online = !!(d && d.proxy && d.proxy.up);
@@ -6195,13 +6466,29 @@ $dashboardHtmlContent = @'
     nameInput.readOnly = isEdit;
     nameInput.title = isEdit ? 'Provider name cannot be changed — add a new provider for a different slug.' : '';
     $('pfBaseUrl').value = editing ? editing.baseUrl || '' : '';
+    $('pfEnabled').checked = editing ? editing.enabled !== false : true;
     const tokenInput = $('pfToken');
     tokenInput.value = '';
-    tokenInput.placeholder = isEdit && editing.hasToken ? 'Leave blank to keep the saved API key' : 'sk-...';
-    $('pfTokenHint').textContent = isEdit && editing.hasToken
-      ? 'A saved API key exists. Leave this field blank to keep it, or type a new key to replace it. Saved keys are never displayed.'
-      : 'Stored only in your local config.json. The dashboard never displays a saved key again.';
-    $('pfTokenOptional').textContent = isEdit && editing.hasToken ? 'leave blank to keep existing key' : 'optional for keyless local upstreams';
+    // Multi-key state: saved keys exist only as masked previews, so edits are
+    // incremental (add a typed key, remove saved ones by chip index).
+    providerModalState.keys = isEdit && Array.isArray(editing.keyMasks) ? editing.keyMasks.map((mask, idx) => ({ mask, idx })) : [];
+    providerModalState.removed = [];
+    renderKeyChips();
+    const keyCount = isEdit ? (editing.keyCount || (editing.hasToken ? 1 : 0)) : 0;
+    tokenInput.placeholder = !isEdit ? 'sk-...' : keyCount > 0 ? 'Type a new key to ADD it to this provider' : 'sk-...';
+    $('pfTokenHint').textContent = !isEdit
+      ? 'Stored only in your local config.json. The dashboard never displays a saved key again.'
+      : keyCount > 1
+        ? 'This provider has ' + keyCount + ' keys (shown masked above). Requests rotate across them; type here to add another, or remove saved keys with the × buttons.'
+        : keyCount === 1
+          ? 'A saved API key exists. Type a new key to replace it, or leave blank to keep it. Saved keys are never displayed.'
+          : 'Stored only in your local config.json. The dashboard never displays a saved key again.';
+    $('pfTokenOptional').textContent = isEdit && keyCount > 0 ? 'add or remove keys below' : 'optional for keyless local upstreams';
+    const stratRow = $('pfStrategyRow');
+    stratRow.hidden = !(isEdit && keyCount > 1);
+    $('pfKeyStrategy').value = isEdit && editing.keyStrategy ? editing.keyStrategy : 'round-robin';
+    $('pfStickyLimit').value = isEdit && Number.isInteger(editing.stickyRoundRobinLimit) ? editing.stickyRoundRobinLimit : 3;
+    $('pfStickyWrap').hidden = $('pfKeyStrategy').value !== 'round-robin-sticky';
     setTokenVisibility(false);
     $('pfUserAgent').value = editing && editing.userAgent ? editing.userAgent : '';
     $('pfOriginator').value = editing && editing.originator ? editing.originator : '';
@@ -6241,6 +6528,9 @@ $dashboardHtmlContent = @'
     $('providerModal').hidden = true;
     $('providerModalBackdrop').hidden = true;
     $('pfToken').value = '';
+    providerModalState.keys = [];
+    providerModalState.removed = [];
+    renderKeyChips();
     setTokenVisibility(false);
     providerModalState.editing = null;
     if (lastProviderFocus && typeof lastProviderFocus.focus === 'function') {
@@ -6267,7 +6557,10 @@ $dashboardHtmlContent = @'
     const userAgent = $('pfUserAgent').value.trim();
     const originator = $('pfOriginator').value.trim();
     const version = $('pfVersion').value.trim();
-    const setActive = $('pfSetActive').checked;
+    // setActive only counts when the provider is also enabled: the server
+    // rejects setActive on a disabled provider, and the forced-checked box
+    // for the active provider must not block disabling it.
+    const setActive = $('pfSetActive').checked && $('pfEnabled').checked;
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/.test(name)) {
       setModalError('Provider name must be 1–40 letters, numbers, dots, hyphens or underscores, starting with a letter or number.');
       $('pfName').focus();
@@ -6291,8 +6584,19 @@ $dashboardHtmlContent = @'
       $('pfBaseUrl').focus();
       return;
     }
-    const payload = { name, baseUrl, model, modelAliases: aliases, allowedModels, blockedModels, userAgent, originator, version, setActive };
-    if (token) payload.bearerToken = token;
+    const payload = { name, baseUrl, model, modelAliases: aliases, allowedModels, blockedModels, userAgent, originator, version, enabled: $('pfEnabled').checked, setActive };
+    if (editingName) {
+      // Editing: manage keys incrementally. Never send bearerToken here — a
+      // legacy single-key payload would replace the whole pool.
+      if (token) payload.addKeys = [token];
+      if (providerModalState.removed.length) payload.removeKeyIndexes = [...new Set(providerModalState.removed)];
+      if (!$('pfStrategyRow').hidden) {
+        payload.keyStrategy = $('pfKeyStrategy').value;
+        if (payload.keyStrategy === 'round-robin-sticky') payload.stickyRoundRobinLimit = Number($('pfStickyLimit').value) || 3;
+      }
+    } else if (token) {
+      payload.bearerToken = token;
+    }
     providerModalState.saving = true;
     const saveBtn = $('pfSave');
     const delBtn = $('pfDelete');
@@ -6356,6 +6660,24 @@ $dashboardHtmlContent = @'
       showToast('Provider "' + (j.mode || name) + '" is now active for new /v1 requests.');
     } catch (e) {
       showToast('Could not switch provider: ' + (e && e.message ? e.message : String(e)), true);
+    }
+    await refreshNow();
+  }
+  async function toggleProviderEnabled(name, enable, btn) {
+    if (!state.data || !state.data.proxy || !state.data.proxy.up) {
+      showToast('Proxy is offline — reconnect before changing providers.', true);
+      return;
+    }
+    if (!enable && !window.confirm('Disable provider "' + name + '"?\n\nNew requests stop using it immediately — explicit /m/' + name + '/v1 calls are rejected with 403. In-flight requests are not affected. The provider keeps its API key and settings until re-enabled.')) return;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = enable ? 'Enabling…' : 'Disabling…';
+    }
+    try {
+      await apiJson('/api/providers', 'POST', { name, enabled: enable });
+      showToast((enable ? 'Enabled provider "' : 'Disabled provider "') + name + '".');
+    } catch (e) {
+      showToast('Could not change provider: ' + (e && e.message ? e.message : String(e)), true);
     }
     await refreshNow();
   }
@@ -6666,6 +6988,7 @@ $dashboardHtmlContent = @'
   $('providerForm').addEventListener('submit', submitProviderForm);
   $('pfDelete').addEventListener('click', deleteProviderFromModal);
   $('pfTokenToggle').addEventListener('click', () => setTokenVisibility($('pfToken').type === 'password'));
+  $('pfKeyStrategy').addEventListener('change', () => { $('pfStickyWrap').hidden = $('pfKeyStrategy').value !== 'round-robin-sticky'; });
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
     if (!$('settingsModal').hidden) closeSettingsModal();

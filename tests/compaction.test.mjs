@@ -140,6 +140,23 @@ test('ParallelToolBatchAtomicityTests: out-of-order results, Chat tool calls and
   await assert.rejects(compact({ model: 'fixture', input: [first, ...notes, { type: 'mcp_call', id: 'unknown' }, last] }), tooLarge);
 });
 
+test('Codex history compat: agent_message and additional_tools are accepted while tool checks stay strict', async () => {
+  const agent = { type: 'agent_message', id: 'msg_1', author: 'a', recipient: 'b',
+    content: [{ type: 'input_text', text: 'subagent finished' }, { type: 'encrypted_content', encrypted_content: 'opaque' }] };
+  const extra = { type: 'additional_tools', id: 'at_1', role: 'developer', tools: [{ type: 'custom', name: 'exec' }] };
+  const body = { model: 'fixture', input: [first, ...notes.slice(0, 4), extra, ...notes.slice(4), agent, last] };
+  const result = JSON.parse(await compact(body, { maxInputItems: 12 }));
+  assert.ok(result.input.length <= 12);
+  assert.deepEqual(result.input.filter(item => item.type === 'additional_tools'), [extra]);
+  assert.deepEqual(result.input.filter(item => item.role === 'user'), [first, last]);
+  const tight = JSON.parse(await compact(body, { maxInputItems: 5 }));
+  assert.deepEqual(tight.input.filter(item => item.type === 'additional_tools'), [extra]);
+  assert.ok(!tight.input.some(item => item.type === 'agent_message'));
+  assert.deepEqual(tight.input.filter(item => item.role === 'user'), [first, last]);
+  const badAgent = { ...agent, content: [{ type: 'function_call', call_id: 'c1', name: 'lookup', arguments: '{}' }] };
+  await assert.rejects(compact({ model: 'fixture', input: [first, ...notes, badAgent, last] }), tooLarge);
+});
+
 test('Compaction rejects ambiguous tool associations even within an older mandatory batch', async () => {
   const call = batch[1], result = batch[9];
   const orphan = { ...result, call_id: 'missing' };

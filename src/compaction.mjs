@@ -31,7 +31,7 @@ function unsupportedContentTool(part) {
 }
 
 function hasUnrecognizedToolStructure(item) {
-  return item?.type != null && !['message', 'reasoning'].includes(item.type) && !toolKinds.has(item.type) ||
+  return item?.type != null && !['message', 'reasoning', 'agent_message', 'additional_tools'].includes(item.type) && !toolKinds.has(item.type) ||
     item?.function_call != null || item?.role === 'function' || // Legacy Chat calls have no IDs.
     item?.tool_calls != null && !Array.isArray(item.tool_calls) ||
     Array.isArray(item?.content) && item.content.some(unsupportedContentTool);
@@ -182,7 +182,7 @@ export function compactionPlan(body, limit, options = {}) {
   const protectedIndices = new Set([input.length - 1, users.at(-1)]);
   if (options.preserveFirstUserTurn !== false) protectedIndices.add(users[0]);
   input.forEach((item, index) => {
-    if (['system', 'developer'].includes(item?.role) || options.preserveItems?.has(item) ||
+    if (['system', 'developer'].includes(item?.role) || item?.type === 'additional_tools' || options.preserveItems?.has(item) ||
         options.generatedSummaries?.has(item) || isGeneratedSummary(item) ||
         preferredUsers.has(index) && toolRefs(item).length > 0) protectedIndices.add(index);
   });

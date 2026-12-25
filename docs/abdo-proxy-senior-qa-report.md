@@ -356,3 +356,17 @@ Only `omniai`, `inferway.ai`, `sharellm` serve real completions. `omniai` interm
 **Abdo state:** live default mode remains `omniai`; modes 11 -> 13 (`duduplus`, `seh-lat` added, enabled, not active); config backup `src/config.json.bak-20261225-032852` (11 modes, `defaultMode=omniai`); `src/config.json` is gitignored; no Abdo code changed. Ports: Abdo `8789` (PID 8848), dashboard `8788` (PID 10708), 9Router `20128` (PID 13308), `20129` free.
 
 **Sign-off:** both providers configured and verified; 9Router Switchly traffic now flows through Abdo. Open caveat: duduplus upstream reliability remains external/intermittent.
+
+---
+
+## 13. Codex 413 "unrecognized history item or tool association" fix (2026-12-25, follow-up)
+
+**Symptom:** Codex (thread `01a27733-2ea5-7170-9f42-3c94ec2afea2`, cwd `C:\docker\ToolNexus`) failed turns with HTTP 413 `relay_context_too_large`: "Cannot compact without losing protected history (unrecognized history item or tool association). Compact in the client or increase the configured limit." Codex retried the request 5 times; 9Router walked its combo members and each mode returned the same 413 from Abdo `src/compaction.mjs`.
+
+**Root cause:** `hasUnrecognizedToolStructure` only allowed `message`, `reasoning` and the four function/custom tool call/output types. The thread's Responses input contains 271 `agent_message` and 7 `additional_tools` items (newer Codex input item types). Replaying all 33,434 `response_item`s from the thread rollout through the same predicate flagged only these two item types. Offline `compactBody` repro confirmed adding either type alone triggers the identical 413, while the same body without them compacts.
+
+**Fix:** `src/compaction.mjs` now accepts `agent_message` and `additional_tools`; `additional_tools` is protected from omission alongside system/developer instructions (even without a developer role). `agent_message` behaves like assistant-style history (droppable/summarizable). Tool-nesting checks stay strict: an `agent_message` containing a `function_call` content part still fails closed. `install-abdo-proxy.ps1` and `update-abdo-proxy.ps1` were regenerated with `npm run build:ps1`.
+
+**Verification:** new regression test in `tests/compaction.test.mjs` (28/28 pass); `npm test` (proxy suite) all pass; `npm run check:syntax` and `check:bundles` pass. `npm run check:leaks` still fails only on the pre-existing gitignored local runtime artifacts under `src/` (QA-3). Live Abdo restarted on `8789` (PID 11336), health 200 `ok:true`, default mode unchanged (`xingchiapi-gpt`). Dashboard (`8788`, PID 6572) was restarted with `CHATFLOWAI_PROXY_URL=http://127.0.0.1:8789` and reports `proxy.up=true`; the earlier "Proxy unreachable at http://127.0.0.1:8787" came from the dashboard's 8787 default, which is Headroom's port, not Abdo's. The dashboard fix was environment-only (no default changed).
+
+**Untouched:** 9Router (`20128`), live `src/config.json`, and `20129` (free).
